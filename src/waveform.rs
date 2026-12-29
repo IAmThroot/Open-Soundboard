@@ -319,4 +319,46 @@ mod tests {
         assert!(trim_durations(0.0, 0.5, -5.0).is_none());
         assert!(trim_durations(0.0, 0.5, 1e38).is_none());
     }
+
+    #[test]
+    fn zero_byte_file_is_a_plain_language_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "open-soundboard-waveform-zero-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty.wav");
+        std::fs::write(&path, []).unwrap();
+        assert!(build_waveform(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unusual_sample_rate_and_multichannel_wav_decode() {
+        let dir = std::env::temp_dir().join(format!(
+            "open-soundboard-waveform-quad-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quad_22k.wav");
+        let spec = hound::WavSpec {
+            channels: 4,
+            sample_rate: 22_050,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for _ in 0..22_050 {
+            for ch in 0..4 {
+                writer
+                    .write_sample(if ch == 0 { 16_384 } else { 0 })
+                    .unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+        let wave = build_waveform(&path).unwrap();
+        assert_eq!(wave.peaks.len(), WAVE_BUCKETS);
+        assert!((wave.duration_secs - 1.0).abs() < 0.05);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

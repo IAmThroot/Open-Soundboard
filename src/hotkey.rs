@@ -71,6 +71,9 @@ pub enum HotkeyCommand {
     /// The audio engine was restarted and now listens on a new channel. The
     /// listener keeps the newest sender so presses never target a dead engine.
     SetAudio(Sender<AudioCommand>),
+
+    /// Updates a slot's gain in the live routing table without touching OS grabs.
+    UpdateSlotVolume(SlotId, f32),
 }
 
 #[derive(Debug)]
@@ -93,16 +96,73 @@ pub enum HotkeyEvent {
 pub fn spawn_hotkey_thread(
     audio_tx: Sender<AudioCommand>,
     ctx: egui::Context,
+    suspended: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (Sender<HotkeyCommand>, Receiver<HotkeyEvent>) {
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<HotkeyCommand>();
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<HotkeyEvent>();
 
     std::thread::Builder::new()
         .name("hotkey-listener".to_owned())
-        .spawn(move || run_listener(cmd_rx, event_tx, audio_tx, ctx))
+        .spawn(move || run_listener(cmd_rx, event_tx, audio_tx, ctx, suspended))
         .expect("failed to spawn hotkey listener thread");
 
     (cmd_tx, event_rx)
+}
+
+/// Returns true if two hotkey bindings map to any shared physical OS key.
+pub fn hotkeys_overlap(a: &Hotkey, b: &Hotkey) -> bool {
+    let (Ok(ak), Ok(bk)) = (to_global_hotkeys(a), to_global_hotkeys(b)) else {
+        return a == b;
+    };
+    ak.iter()
+        .any(|k| bk.iter().any(|other| k.id() == other.id()))
+}
+
+/// `egui-winit` collapses several numpad keys (`Numpad0`–`Numpad9`,
+/// `NumpadSubtract`, `NumpadDivide`, `NumpadDecimal`, `NumpadAdd`) into the
+/// same `egui::Key` variants as their main-keyboard counterparts. On Windows,
+/// check the physical Win32 virtual key state at capture time so top-row and
+/// numpad keys are recorded and registered independently.
+#[cfg(windows)]
+pub fn refine_captured_key(label: &str) -> String {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, GetKeyState, VK_ADD, VK_DECIMAL, VK_DIVIDE, VK_NUMPAD0, VK_NUMPAD1,
+        VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8,
+        VK_NUMPAD9, VK_SUBTRACT,
+    };
+
+    let candidate: Option<(u16, &str)> = match label {
+        "0" | "Insert" => Some((VK_NUMPAD0, "Numpad0")),
+        "1" | "End" => Some((VK_NUMPAD1, "Numpad1")),
+        "2" | "Down" => Some((VK_NUMPAD2, "Numpad2")),
+        "3" | "PageDown" => Some((VK_NUMPAD3, "Numpad3")),
+        "4" | "Left" => Some((VK_NUMPAD4, "Numpad4")),
+        "5" => Some((VK_NUMPAD5, "Numpad5")),
+        "6" | "Right" => Some((VK_NUMPAD6, "Numpad6")),
+        "7" | "Home" => Some((VK_NUMPAD7, "Numpad7")),
+        "8" | "Up" => Some((VK_NUMPAD8, "Numpad8")),
+        "9" | "PageUp" => Some((VK_NUMPAD9, "Numpad9")),
+        "Minus" => Some((VK_SUBTRACT, "NumpadSubtract")),
+        "Slash" => Some((VK_DIVIDE, "NumpadDivide")),
+        "Period" | "Delete" => Some((VK_DECIMAL, "NumpadDecimal")),
+        "Plus" => Some((VK_ADD, "NumpadAdd")),
+        _ => None,
+    };
+
+    if let Some((vk, numpad_label)) = candidate {
+        // Check both synchronous thread state (GetKeyState) and live hardware
+        // state (GetAsyncKeyState) so Ctrl/Alt/Shift chords are not missed.
+        let down = unsafe { GetKeyState(vk as i32) < 0 || GetAsyncKeyState(vk as i32) < 0 };
+        if down {
+            return numpad_label.to_owned();
+        }
+    }
+    label.to_owned()
+}
+
+#[cfg(not(windows))]
+pub fn refine_captured_key(label: &str) -> String {
+    label.to_owned()
 }
 
 pub fn to_global_hotkeys(binding: &Hotkey) -> Result<Vec<GlobalKey>, String> {
@@ -124,35 +184,14 @@ pub fn to_global_hotkeys(binding: &Hotkey) -> Result<Vec<GlobalKey>, String> {
     let mut keys = Vec::new();
     if let Some(code) = code_for_label(&binding.key) {
         keys.push(GlobalKey::new(mods, code));
-    }
-
-    if let Some(twin) = twin_code_for_label(&binding.key) {
-        let twin_key = GlobalKey::new(mods, twin);
-        if !keys.contains(&twin_key) {
-            keys.push(twin_key);
-        }
+    } else if binding.key == "Plus" {
+        keys.push(GlobalKey::new(mods, Code::NumpadAdd));
     }
 
     if keys.is_empty() {
         Err(unsuitable_key_reason(&binding.key))
     } else {
         Ok(keys)
-    }
-}
-
-fn twin_code_for_label(label: &str) -> Option<Code> {
-    if label.len() == 1 && label.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
-        return format!("Numpad{label}").parse::<Code>().ok();
-    }
-    match label {
-        "Plus" => Some(Code::NumpadAdd),
-        "Minus" => Some(Code::NumpadSubtract),
-        "Slash" => Some(Code::NumpadDivide),
-        "Period" => Some(Code::NumpadDecimal),
-        "Comma" => Some(Code::NumpadComma),
-        "Enter" => Some(Code::NumpadEnter),
-        "Equals" => Some(Code::NumpadEqual),
-        _ => None,
     }
 }
 
@@ -194,7 +233,7 @@ fn code_for_label(label: &str) -> Option<Code> {
 
 fn unsuitable_key_reason(label: &str) -> String {
     match label {
-        "Colon" | "Plus" | "Pipe" | "Questionmark" | "Exclamationmark" | "OpenCurlyBracket"
+        "Colon" | "Pipe" | "Questionmark" | "Exclamationmark" | "OpenCurlyBracket"
         | "CloseCurlyBracket" => format!(
             "“{label}” needs Shift on most keyboards, so it can't be grabbed on its own. \
              Bind its base key with Shift instead."
@@ -216,6 +255,7 @@ fn run_listener(
     event_tx: Sender<HotkeyEvent>,
     mut audio_tx: Sender<AudioCommand>,
     ctx: egui::Context,
+    suspended: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let manager = match GlobalHotKeyManager::new() {
         Ok(manager) => manager,
@@ -255,6 +295,9 @@ fn run_listener(
                 Ok(HotkeyCommand::SetAudio(tx)) => {
                     audio_tx = tx;
                 }
+                Ok(HotkeyCommand::UpdateSlotVolume(id, volume)) => {
+                    update_routing_volume(&mut routing, id, volume);
+                }
                 Err(_) => {
                     info!("UI hung up; hotkey listener shutting down.");
                     break;
@@ -267,6 +310,9 @@ fn run_listener(
 
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
             if event.state() != HotKeyState::Pressed {
+                continue;
+            }
+            if suspended.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
             let (sent, lost) = dispatch_press(&routing, event.id(), &audio_tx, &event_tx);
@@ -297,6 +343,9 @@ fn run_listener(
             }
             Ok(HotkeyCommand::SetAudio(tx)) => {
                 audio_tx = tx;
+            }
+            Ok(HotkeyCommand::UpdateSlotVolume(id, volume)) => {
+                update_routing_volume(&mut routing, id, volume);
             }
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 info!("UI hung up; hotkey listener shutting down.");
@@ -372,9 +421,8 @@ fn rebuild(
         sent_event = true;
     }
 
-    // A binding can map to more than one physical key (for example "7" grabs
-    // both Digit7 and Numpad7). Only report the binding as rejected when none
-    // of its keys could be registered, so the UI badge stays truthful.
+    // Only report a binding as rejected if none of its mapped physical keys
+    // registered successfully (each binding maps 1:1 today).
     let mut succeeded_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut failed_labels: Vec<(String, String)> = Vec::new();
 
@@ -449,6 +497,21 @@ fn group_bindings(bindings: Vec<HotkeyBinding>) -> GroupedBindings {
         }
     }
     (by_key, rejected)
+}
+
+fn update_routing_volume(routing: &mut HashMap<u32, Vec<PressTarget>>, id: SlotId, volume: f32) {
+    let clamped = if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    for targets in routing.values_mut() {
+        for target in targets {
+            if target.id == id {
+                target.volume = clamped;
+            }
+        }
+    }
 }
 
 fn dispatch_press(
@@ -631,18 +694,24 @@ mod tests {
     }
 
     #[test]
-    fn doublers_with_numpad_twins_are_accepted() {
-        for (label, twin) in [
-            ("Plus", Code::NumpadAdd),
-            ("Minus", Code::NumpadSubtract),
-            ("Slash", Code::NumpadDivide),
-            ("Equals", Code::NumpadEqual),
+    fn numpad_and_top_row_keys_are_distinct() {
+        for (top, numpad, top_code, numpad_code) in [
+            ("1", "Numpad1", Code::Digit1, Code::Numpad1),
+            ("7", "Numpad7", Code::Digit7, Code::Numpad7),
+            ("Enter", "NumpadEnter", Code::Enter, Code::NumpadEnter),
+            ("Minus", "NumpadSubtract", Code::Minus, Code::NumpadSubtract),
+            ("Slash", "NumpadDivide", Code::Slash, Code::NumpadDivide),
+            ("Period", "NumpadDecimal", Code::Period, Code::NumpadDecimal),
+            ("Comma", "NumpadComma", Code::Comma, Code::NumpadComma),
+            ("Equals", "NumpadEqual", Code::Equal, Code::NumpadEqual),
         ] {
-            let keys = to_global_hotkeys(&simple(label)).unwrap();
-            assert!(
-                keys.iter().any(|k| k.key == twin),
-                "{label} should grab {twin:?}"
-            );
+            let top_keys = to_global_hotkeys(&simple(top)).unwrap();
+            let numpad_keys = to_global_hotkeys(&simple(numpad)).unwrap();
+            assert_eq!(top_keys.len(), 1);
+            assert_eq!(numpad_keys.len(), 1);
+            assert_eq!(top_keys[0].key, top_code);
+            assert_eq!(numpad_keys[0].key, numpad_code);
+            assert_ne!(top_keys[0].id(), numpad_keys[0].id());
         }
     }
 
@@ -657,15 +726,6 @@ mod tests {
     }
 
     #[test]
-    fn digits_grab_both_top_row_and_numpad() {
-        let keys = to_global_hotkeys(&simple("7")).unwrap();
-        assert_eq!(keys.len(), 2);
-        let codes: Vec<Code> = keys.iter().map(|k| k.key).collect();
-        assert!(codes.contains(&Code::Digit7));
-        assert!(codes.contains(&Code::Numpad7));
-    }
-
-    #[test]
     fn plus_grabs_numpad_add_only() {
         let keys = to_global_hotkeys(&simple("Plus")).unwrap();
         assert_eq!(keys.len(), 1);
@@ -673,15 +733,24 @@ mod tests {
     }
 
     #[test]
-    fn twins_share_routing_with_the_primary() {
-        let bindings = vec![binding(1, "3", "/a.mp3")];
+    fn numpad_and_top_row_route_independently() {
+        let bindings = vec![binding(1, "1", "/a.mp3"), binding(2, "Numpad1", "/b.mp3")];
         let (groups, rejected) = group_bindings(bindings);
         assert!(rejected.is_empty());
         assert_eq!(groups.len(), 2);
-        for group in groups.values() {
-            assert_eq!(group.targets.len(), 1);
-            assert_eq!(group.targets[0].id, 1);
-        }
+        let top = to_global_hotkeys(&simple("1")).unwrap()[0];
+        let num = to_global_hotkeys(&simple("Numpad1")).unwrap()[0];
+        assert_eq!(groups[&top].targets.len(), 1);
+        assert_eq!(groups[&top].targets[0].id, 1);
+        assert_eq!(groups[&num].targets.len(), 1);
+        assert_eq!(groups[&num].targets[0].id, 2);
+    }
+
+    #[test]
+    fn hotkeys_overlap_detects_mapped_aliases() {
+        assert!(hotkeys_overlap(&simple("Plus"), &simple("NumpadAdd")));
+        assert!(hotkeys_overlap(&simple("Equals"), &simple("Equal")));
+        assert!(!hotkeys_overlap(&simple("1"), &simple("Numpad1")));
     }
 
     #[test]

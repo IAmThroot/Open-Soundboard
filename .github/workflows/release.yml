@@ -1,6 +1,6 @@
 name: Release
 
-# Tag a version (e.g. v0.1.4) to build the Windows installer and the portable zip
+# Tag a version (e.g. v0.1.5) to build the Windows installer and the portable zip
 # and attach them to a GitHub release. Also runnable manually (workflow_dispatch)
 # as a dry run: artifacts are uploaded, but no release is created.
 on:
@@ -19,8 +19,8 @@ jobs:
     name: build installer + portable
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -94,12 +94,26 @@ jobs:
           Stop-Process -Id $p.Id -Force
           Write-Host "Release binary stayed alive."
 
-      - uses: actions/upload-artifact@v4
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $setup = "dist\OpenSoundboard-Setup-$env:APP_VERSION.exe"
+          $portable = "dist\OpenSoundboard-$env:APP_VERSION-portable.zip"
+          $lines = foreach ($file in @($setup, $portable)) {
+            $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
+            $name = Split-Path -Leaf $file
+            "$hash  $name"
+          }
+          $lines | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: OpenSoundboard-artifacts
           path: |
             dist/OpenSoundboard-Setup-*.exe
             dist/OpenSoundboard-*-portable.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Attach to the GitHub release
@@ -111,13 +125,14 @@ jobs:
           $tag = "${{ github.ref_name }}"
           $setup = "dist\OpenSoundboard-Setup-$env:APP_VERSION.exe"
           $portable = "dist\OpenSoundboard-$env:APP_VERSION-portable.zip"
+          $sums = "dist\SHA256SUMS.txt"
           
           # Check if release exists (e.g. drafted or created via web UI)
           $exists = gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Release $tag already exists; uploading assets..."
-            gh release upload $tag $setup $portable --clobber
+            gh release upload $tag $setup $portable $sums --clobber
           } else {
             Write-Host "Creating release $tag..."
-            gh release create $tag $setup $portable --title "Open Soundboard $env:APP_VERSION" --generate-notes
+            gh release create $tag $setup $portable $sums --title "Open Soundboard $env:APP_VERSION" --generate-notes
           }

@@ -16,6 +16,36 @@ pub const GOOD_TINT: Color32 = Color32::from_rgb(0x1a, 0x2a, 0x22);
 pub const DANGER: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
 pub const WARN: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
 
+pub const BOARD_COLOR_NAMES: &[&str] =
+    &["Blue", "Teal", "Violet", "Rose", "Amber", "Emerald", "Red"];
+
+/// Curated dark-mode-friendly accent colors for per-board identity.
+pub const BOARD_COLORS: &[Color32] = &[
+    Color32::from_rgb(0x25, 0x63, 0xeb), // Blue (default)
+    Color32::from_rgb(0x0d, 0x94, 0x88), // Teal
+    Color32::from_rgb(0x7c, 0x3a, 0xed), // Violet
+    Color32::from_rgb(0xdb, 0x27, 0x77), // Rose
+    Color32::from_rgb(0xd9, 0x77, 0x06), // Amber
+    Color32::from_rgb(0x05, 0x96, 0x69), // Emerald
+    Color32::from_rgb(0xdc, 0x26, 0x26), // Red
+];
+
+pub fn board_accent(index: Option<u8>) -> Color32 {
+    index
+        .and_then(|i| BOARD_COLORS.get(i as usize).copied())
+        .unwrap_or(ACCENT)
+}
+
+/// Low-opacity background tint derived from a board accent color.
+pub fn board_soft(accent: Color32) -> Color32 {
+    let blend = |bg: u8, fg: u8| -> u8 { ((bg as f32 * 0.80) + (fg as f32 * 0.20)).round() as u8 };
+    Color32::from_rgb(
+        blend(PANEL.r(), accent.r()),
+        blend(PANEL.g(), accent.g()),
+        blend(PANEL.b(), accent.b()),
+    )
+}
+
 pub fn apply(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
 

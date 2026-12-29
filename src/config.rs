@@ -14,8 +14,42 @@ pub const CONFIG_FILE_NAME: &str = "config.json";
 const BACKUP_SUFFIX: &str = "json.bak";
 const V1_BACKUP_SUFFIX: &str = "json.v1.bak";
 
+pub const MAX_BOARDS: usize = 50;
+pub const MAX_SOUNDS_PER_BOARD: usize = 150;
+pub const MAX_BOARD_NAME_CHARS: usize = 64;
+pub const MAX_SOUND_NAME_CHARS: usize = 256;
+
 fn default_volume() -> f32 {
     0.7
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn sanitize_volume(volume: f32, fallback: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        fallback.clamp(0.0, 1.0)
+    }
+}
+
+pub fn sanitize_name(name: &str, max_chars: usize, fallback: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    trimmed.chars().take(max_chars).collect()
+}
+
+fn next_unused_id(used: &HashSet<u64>, current_max: u64) -> Option<u64> {
+    if let Some(next) = current_max.checked_add(1) {
+        if next != 0 && !used.contains(&next) {
+            return Some(next);
+        }
+    }
+    (1..=u64::MAX).find(|candidate| !used.contains(candidate))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,6 +90,14 @@ pub struct AppState {
 
     #[serde(default)]
     pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub warn_typing_hotkeys: bool,
+    #[serde(default)]
+    pub check_for_updates: bool,
+    #[serde(default)]
+    pub last_update_check: Option<u64>,
+    #[serde(default)]
+    pub dismissed_update_version: Option<String>,
     #[serde(default)]
     pub stop_hotkey: Option<Hotkey>,
     #[serde(default)]
@@ -72,6 +114,10 @@ impl Default for AppState {
             output_device_name: None,
             input_device_name: None,
             close_to_tray: false,
+            warn_typing_hotkeys: true,
+            check_for_updates: false,
+            last_update_check: None,
+            dismissed_update_version: None,
             stop_hotkey: None,
             boards: vec![Board::empty(1, "My Sounds")],
             active_board: 1,
@@ -322,43 +368,65 @@ fn migrate_v1(v1: AppConfig) -> AppState {
             stop_hotkey = None;
         }
     }
-    AppState {
+    sanitize_state(AppState {
         version: STATE_VERSION,
-        volume: v1.volume.clamp(0.0, 1.0),
+        volume: sanitize_volume(v1.volume, default_volume()),
         output_device_name: v1.output_device_name,
         input_device_name: None,
         close_to_tray: false,
+        warn_typing_hotkeys: true,
+        check_for_updates: false,
+        last_update_check: None,
+        dismissed_update_version: None,
         stop_hotkey,
         boards: vec![Board {
             id: 1,
             name: "My Sounds".to_owned(),
+            color: None,
             slots,
         }],
         active_board: 1,
-    }
+    })
 }
 
 fn sanitize_state(mut state: AppState) -> AppState {
-    state.volume = state.volume.clamp(0.0, 1.0);
+    state.volume = sanitize_volume(state.volume, default_volume());
     state.version = STATE_VERSION;
+
+    if state.boards.len() > MAX_BOARDS {
+        warn!(
+            "State has {} boards (max {MAX_BOARDS}); truncating extras.",
+            state.boards.len()
+        );
+        state.boards.truncate(MAX_BOARDS);
+    }
 
     if state.boards.is_empty() {
         warn!("State has no boards; creating a fresh one.");
         state.boards.push(Board::empty(1, "My Sounds"));
     }
 
-    // Deduplicate board IDs (L1)
+    // Deduplicate board IDs (L1) and sanitize board names
     let mut seen_board_ids = HashSet::new();
     let mut max_board_id: BoardId = state.boards.iter().map(|b| b.id).max().unwrap_or(0);
     for board in &mut state.boards {
-        if !seen_board_ids.insert(board.id) || board.id == 0 {
-            max_board_id = max_board_id.saturating_add(1);
-            warn!(
-                "Duplicate or zero board id {}; reassigning to {max_board_id}.",
-                board.id
-            );
-            board.id = max_board_id;
-            seen_board_ids.insert(max_board_id);
+        board.name = sanitize_name(&board.name, MAX_BOARD_NAME_CHARS, "Untitled Board");
+        if board
+            .color
+            .is_some_and(|idx| idx as usize >= crate::theme::BOARD_COLORS.len())
+        {
+            board.color = None;
+        }
+        if board.id == 0 || !seen_board_ids.insert(board.id) {
+            if let Some(new_id) = next_unused_id(&seen_board_ids, max_board_id) {
+                warn!(
+                    "Duplicate or zero board id {}; reassigning to {new_id}.",
+                    board.id
+                );
+                board.id = new_id;
+                max_board_id = max_board_id.max(new_id);
+                seen_board_ids.insert(new_id);
+            }
         }
     }
 
@@ -372,16 +440,26 @@ fn sanitize_state(mut state: AppState) -> AppState {
         .unwrap_or(0);
 
     for board in &mut state.boards {
+        if board.slots.len() > MAX_SOUNDS_PER_BOARD {
+            warn!(
+                "Board {:?} has {} sounds (max {MAX_SOUNDS_PER_BOARD}); truncating extras.",
+                board.name,
+                board.slots.len()
+            );
+            board.slots.truncate(MAX_SOUNDS_PER_BOARD);
+        }
         board.slots = sanitize_slots(std::mem::take(&mut board.slots));
         for slot in &mut board.slots {
-            if !seen_slot_ids.insert(slot.id) || slot.id == 0 {
-                max_slot_id = max_slot_id.saturating_add(1);
-                warn!(
-                    "Duplicate or zero slot id {} on {:?}; reassigning to {max_slot_id}.",
-                    slot.id, slot.name
-                );
-                slot.id = max_slot_id;
-                seen_slot_ids.insert(max_slot_id);
+            if slot.id == 0 || !seen_slot_ids.insert(slot.id) {
+                if let Some(new_id) = next_unused_id(&seen_slot_ids, max_slot_id) {
+                    warn!(
+                        "Duplicate or zero slot id {} on {:?}; reassigning to {new_id}.",
+                        slot.id, slot.name
+                    );
+                    slot.id = new_id;
+                    max_slot_id = max_slot_id.max(new_id);
+                    seen_slot_ids.insert(new_id);
+                }
             }
         }
     }
@@ -391,17 +469,23 @@ fn sanitize_state(mut state: AppState) -> AppState {
     }
 
     if let Some(stop) = state.stop_hotkey.clone() {
-        let clash = state
-            .boards
-            .iter()
-            .flat_map(|b| b.slots.iter())
-            .any(|s| s.hotkey.as_ref() == Some(&stop));
-        if clash {
-            warn!(
-                "Stop key {} clashes with a sound; dropping it.",
-                stop.display()
-            );
+        let valid = crate::hotkey::to_global_hotkeys(&stop).is_ok();
+        if !valid {
+            warn!("Stop key {} is not supported; dropping it.", stop.display());
             state.stop_hotkey = None;
+        } else {
+            let clash = state.boards.iter().flat_map(|b| b.slots.iter()).any(|s| {
+                s.hotkey
+                    .as_ref()
+                    .is_some_and(|h| crate::hotkey::hotkeys_overlap(h, &stop))
+            });
+            if clash {
+                warn!(
+                    "Stop key {} clashes with a sound; dropping it.",
+                    stop.display()
+                );
+                state.stop_hotkey = None;
+            }
         }
     }
     state
@@ -413,6 +497,7 @@ fn sanitize_slots(slots: Vec<SoundSlot>) -> Vec<SoundSlot> {
         let Some(path) = slot.file_path.clone() else {
             continue;
         };
+        slot.name = sanitize_name(&slot.name, MAX_SOUND_NAME_CHARS, "Untitled Sound");
         slot.missing = !path.exists();
         if slot.missing {
             info!(
@@ -444,21 +529,29 @@ fn sanitize_slots(slots: Vec<SoundSlot>) -> Vec<SoundSlot> {
         clean.push(slot);
     }
 
-    let mut seen: HashSet<Hotkey> = HashSet::new();
+    let mut seen: Vec<Hotkey> = Vec::new();
     for slot in &mut clean {
-        slot.volume = if slot.volume.is_finite() {
-            slot.volume.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        slot.volume = sanitize_volume(slot.volume, 1.0);
         if let Some(hotkey) = slot.hotkey.clone() {
-            if !seen.insert(hotkey.clone()) {
+            if crate::hotkey::to_global_hotkeys(&hotkey).is_err() {
+                warn!(
+                    "Unsupported hotkey {} on {:?}; unbinding it.",
+                    hotkey.display(),
+                    slot.name
+                );
+                slot.hotkey = None;
+            } else if seen
+                .iter()
+                .any(|existing| crate::hotkey::hotkeys_overlap(existing, &hotkey))
+            {
                 warn!(
                     "Duplicate binding {} on {:?}; unbinding it.",
                     hotkey.display(),
                     slot.name
                 );
                 slot.hotkey = None;
+            } else {
+                seen.push(hotkey);
             }
         }
     }
@@ -466,19 +559,18 @@ fn sanitize_slots(slots: Vec<SoundSlot>) -> Vec<SoundSlot> {
 }
 
 pub fn next_slot_id(boards: &[Board]) -> SlotId {
-    boards
+    let used: HashSet<SlotId> = boards
         .iter()
         .flat_map(|b| b.slots.iter().map(|s| s.id))
-        .max()
-        .map_or(1, |max| max.saturating_add(1))
+        .collect();
+    let max = used.iter().copied().max().unwrap_or(0);
+    next_unused_id(&used, max).unwrap_or(1)
 }
 
 pub fn next_board_id(boards: &[Board]) -> crate::model::BoardId {
-    boards
-        .iter()
-        .map(|b| b.id)
-        .max()
-        .map_or(1, |max| max.saturating_add(1))
+    let used: HashSet<BoardId> = boards.iter().map(|b| b.id).collect();
+    let max = used.iter().copied().max().unwrap_or(0);
+    next_unused_id(&used, max).unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -524,6 +616,10 @@ mod tests {
             output_device_name: Some("CABLE Input".to_owned()),
             input_device_name: Some("Microphone (Realtek)".to_owned()),
             close_to_tray: true,
+            warn_typing_hotkeys: false,
+            check_for_updates: true,
+            last_update_check: Some(1_700_000_000),
+            dismissed_update_version: Some("0.1.5".to_owned()),
             volume: 0.42,
             stop_hotkey: Some(Hotkey::simple("F9")),
             active_board: 7,
@@ -531,6 +627,7 @@ mod tests {
                 Board {
                     id: 7,
                     name: "Main".to_owned(),
+                    color: Some(2),
                     slots: vec![
                         slot(1, "Boom", Some(Hotkey::simple("F6")), Some("/s/boom.mp3")),
                         slot(9, "Gone", None, Some("/nope/missing.mp3")),
@@ -633,6 +730,7 @@ mod tests {
             Board {
                 id: 1,
                 name: "A".to_owned(),
+                color: None,
                 slots: vec![
                     slot(1, "First", Some(key.clone()), Some("/x/a.mp3")),
                     slot(2, "Second", Some(key.clone()), Some("/x/b.mp3")),
@@ -642,6 +740,7 @@ mod tests {
             Board {
                 id: 2,
                 name: "B".to_owned(),
+                color: None,
                 slots: vec![slot(4, "Other", Some(key.clone()), Some("/x/c.mp3"))],
             },
         ]);
@@ -661,11 +760,13 @@ mod tests {
             Board {
                 id: 1,
                 name: "A".to_owned(),
+                color: None,
                 slots: vec![slot(1, "First", None, Some("/x/a.mp3"))],
             },
             Board {
                 id: 2,
                 name: "B".to_owned(),
+                color: None,
                 slots: vec![slot(2, "Other", Some(stop.clone()), Some("/x/c.mp3"))],
             },
         ]);
@@ -701,6 +802,7 @@ mod tests {
             boards: vec![Board {
                 id: 1,
                 name: "A".to_owned(),
+                color: None,
                 slots: vec![slot(1, "Real", None, real.to_str())],
             }],
             ..AppState::default()
@@ -718,6 +820,7 @@ mod tests {
             Board {
                 id: 2,
                 name: "A".to_owned(),
+                color: None,
                 slots: vec![
                     slot(1, "a", None, Some("/a")),
                     slot(9, "b", None, Some("/b")),
@@ -736,6 +839,7 @@ mod tests {
                 Board {
                     id: 1,
                     name: "Board 1".to_owned(),
+                    color: None,
                     slots: vec![
                         slot(5, "A", None, Some("/a.mp3")),
                         slot(5, "B", None, Some("/b.mp3")),
@@ -744,6 +848,7 @@ mod tests {
                 Board {
                     id: 1,
                     name: "Board 2".to_owned(),
+                    color: None,
                     slots: vec![
                         slot(5, "C", None, Some("/c.mp3")),
                         slot(0, "D", None, Some("/d.mp3")),
@@ -776,5 +881,54 @@ mod tests {
         assert_eq!(cleaned[0].trim_start, 0.0);
         assert_eq!(cleaned[0].trim_end, 1.0);
         assert_eq!(cleaned[0].duration_secs, None);
+    }
+
+    #[test]
+    fn master_volume_names_limits_hotkeys_and_id_overflow_are_sanitized() {
+        let long_board_name = "B".repeat(MAX_BOARD_NAME_CHARS + 20);
+        let long_sound_name = "S".repeat(MAX_SOUND_NAME_CHARS + 20);
+        let mut bad_slot = slot(
+            u64::MAX,
+            &long_sound_name,
+            Some(Hotkey::simple("ShiftLeft")),
+            Some("/a.mp3"),
+        );
+        bad_slot.volume = f32::NAN;
+        let state = AppState {
+            volume: f32::NAN,
+            stop_hotkey: Some(Hotkey::simple("ControlLeft")),
+            boards: vec![Board {
+                id: u64::MAX,
+                name: long_board_name,
+                color: Some(99),
+                slots: (0..MAX_SOUNDS_PER_BOARD + 5)
+                    .map(|i| {
+                        if i == 0 {
+                            bad_slot.clone()
+                        } else {
+                            slot(i as u64 + 1, "ok", None, Some("/a.mp3"))
+                        }
+                    })
+                    .collect(),
+            }],
+            ..AppState::default()
+        };
+        let clean = sanitize_state(state);
+        assert_eq!(clean.volume, default_volume());
+        assert!(clean.stop_hotkey.is_none());
+        assert_eq!(clean.boards[0].name.chars().count(), MAX_BOARD_NAME_CHARS);
+        assert_eq!(clean.boards[0].color, None);
+        assert_eq!(clean.boards[0].slots.len(), MAX_SOUNDS_PER_BOARD);
+        assert_eq!(
+            clean.boards[0].slots[0].name.chars().count(),
+            MAX_SOUND_NAME_CHARS
+        );
+        assert_eq!(clean.boards[0].slots[0].volume, 1.0);
+        assert!(clean.boards[0].slots[0].hotkey.is_none());
+
+        let next_b = next_board_id(&clean.boards);
+        let next_s = next_slot_id(&clean.boards);
+        assert!(next_b > 0 && next_b != u64::MAX);
+        assert!(next_s > 0 && next_s != u64::MAX);
     }
 }

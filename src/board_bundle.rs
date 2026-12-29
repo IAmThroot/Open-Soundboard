@@ -73,9 +73,20 @@ pub fn import(source: &Path, root: &Path) -> Result<Board, String> {
     if bundle.version != 1 || bundle.board.slots.len() != bundle.audio.len() {
         return Err("Invalid or unsupported board bundle".into());
     }
+    if bundle.board.slots.len() > crate::config::MAX_SOUNDS_PER_BOARD {
+        return Err(format!(
+            "Board bundle exceeds {} sounds",
+            crate::config::MAX_SOUNDS_PER_BOARD
+        ));
+    }
     if bundle.audio.iter().map(|a| a.len() as u64).sum::<u64>() > MAX_AUDIO {
         return Err("Board audio exceeds 64 MB".into());
     }
+    bundle.board.name = crate::config::sanitize_name(
+        &bundle.board.name,
+        crate::config::MAX_BOARD_NAME_CHARS,
+        "Imported Board",
+    );
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let dir: PathBuf = (0..)
         .map(|n| root.join(format!("import-{}-{n}", std::process::id())))
@@ -90,14 +101,15 @@ pub fn import(source: &Path, root: &Path) -> Result<Board, String> {
             // Decoder detects format from content, never use bundle paths as destinations.
             let path = dir.join(format!("sound-{index}.audio"));
             fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            slot.name = crate::config::sanitize_name(
+                &slot.name,
+                crate::config::MAX_SOUND_NAME_CHARS,
+                "Untitled Sound",
+            );
             slot.file_path = Some(path);
             slot.missing = false;
             slot.hotkey = None;
-            slot.volume = if slot.volume.is_finite() {
-                slot.volume.clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
+            slot.volume = crate::config::sanitize_volume(slot.volume, 1.0);
             if !slot.trim_start.is_finite()
                 || !slot.trim_end.is_finite()
                 || slot.trim_start < 0.0
@@ -105,6 +117,11 @@ pub fn import(source: &Path, root: &Path) -> Result<Board, String> {
                 || slot.trim_start >= slot.trim_end
             {
                 slot.clear_trim();
+            }
+            if let Some(dur) = slot.duration_secs {
+                if !dur.is_finite() || dur <= 0.0 || dur > 86_400.0 {
+                    slot.clear_trim();
+                }
             }
         }
         Ok(bundle.board)
@@ -161,6 +178,65 @@ mod tests {
         .unwrap();
         assert!(import(&file, &root.join("audio")).is_err());
         assert!(!root.join("audio").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_slot_count_and_sanitizes_names() {
+        let root =
+            std::env::temp_dir().join(format!("soundboard-limit-bundle-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let too_many_file = root.join("too-many.osboard");
+        let slots: Vec<SoundSlot> = (0..=crate::config::MAX_SOUNDS_PER_BOARD)
+            .map(|i| SoundSlot::with_file(i as u64 + 1, "s", "/x.wav"))
+            .collect();
+        let audio = vec![b"x".to_vec(); slots.len()];
+        fs::write(
+            &too_many_file,
+            serde_json::to_vec(&Bundle {
+                version: 1,
+                board: Board {
+                    id: 1,
+                    name: "Too many".to_owned(),
+                    color: None,
+                    slots,
+                },
+                audio,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(import(&too_many_file, &root.join("out1")).is_err());
+
+        let long_name_file = root.join("long-name.osboard");
+        let mut s = SoundSlot::with_file(
+            1,
+            "S".repeat(crate::config::MAX_SOUND_NAME_CHARS + 50),
+            "/x.wav",
+        );
+        s.duration_secs = Some(f32::INFINITY);
+        fs::write(
+            &long_name_file,
+            serde_json::to_vec(&Bundle {
+                version: 1,
+                board: Board {
+                    id: 1,
+                    name: "   ".to_owned(),
+                    color: None,
+                    slots: vec![s],
+                },
+                audio: vec![b"audio".to_vec()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let imported = import(&long_name_file, &root.join("out2")).unwrap();
+        assert_eq!(imported.name, "Imported Board");
+        assert_eq!(
+            imported.slots[0].name.chars().count(),
+            crate::config::MAX_SOUND_NAME_CHARS
+        );
+        assert_eq!(imported.slots[0].duration_secs, None);
         fs::remove_dir_all(root).unwrap();
     }
 }

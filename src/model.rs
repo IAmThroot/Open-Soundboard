@@ -10,6 +10,8 @@ pub struct Board {
     pub id: BoardId,
     pub name: String,
     #[serde(default)]
+    pub color: Option<u8>,
+    #[serde(default)]
     pub slots: Vec<SoundSlot>,
 }
 
@@ -18,6 +20,7 @@ impl Board {
         Self {
             id,
             name: name.into(),
+            color: None,
             slots: Vec::new(),
         }
     }
@@ -60,10 +63,29 @@ impl Hotkey {
             parts.push("Win");
         }
 
+        let key_label = match self.key.as_str() {
+            "NumpadAdd" => "Numpad +".to_owned(),
+            "NumpadSubtract" => "Numpad -".to_owned(),
+            "NumpadMultiply" => "Numpad *".to_owned(),
+            "NumpadDivide" => "Numpad /".to_owned(),
+            "NumpadDecimal" => "Numpad .".to_owned(),
+            other => {
+                if let Some(rest) = other.strip_prefix("Numpad") {
+                    if rest.is_empty() {
+                        "Numpad".to_owned()
+                    } else {
+                        format!("Numpad {rest}")
+                    }
+                } else {
+                    other.to_owned()
+                }
+            }
+        };
+
         if parts.is_empty() {
-            self.key.clone()
+            key_label
         } else {
-            format!("{}+{}", parts.join("+"), self.key)
+            format!("{}+{key_label}", parts.join("+"))
         }
     }
 
@@ -81,14 +103,13 @@ fn is_safe_standalone_key(label: &str) -> bool {
             .parse::<u8>()
             .is_ok_and(|n| (1..=24).contains(&n)),
 
-        "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" | "PageUp"
-        | "PageDown" | "Insert" | "Delete" | "Escape" | "NumLock" | "CapsLock" | "ScrollLock"
-        | "Pause" | "PrintScreen" | "MediaPlayPause" | "MediaStop" | "MediaTrackNext"
-        | "MediaTrackPrevious" | "AudioVolumeDown" | "AudioVolumeMute" | "AudioVolumeUp"
-        | "BrowserBack" | "BrowserForward" | "BrowserRefresh" | "BrowserHome" | "BrowserSearch"
-        | "BrowserStop" | "LaunchApp1" | "LaunchApp2" | "LaunchMail" | "ContextMenu" | "Help" => {
-            true
-        }
+        "Up" | "Down" | "Left" | "Right" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"
+        | "Home" | "End" | "PageUp" | "PageDown" | "Insert" | "Delete" | "Escape" | "NumLock"
+        | "CapsLock" | "ScrollLock" | "Pause" | "PrintScreen" | "MediaPlayPause" | "MediaStop"
+        | "MediaTrackNext" | "MediaTrackPrevious" | "AudioVolumeDown" | "AudioVolumeMute"
+        | "AudioVolumeUp" | "BrowserBack" | "BrowserForward" | "BrowserRefresh" | "BrowserHome"
+        | "BrowserSearch" | "BrowserStop" | "LaunchApp1" | "LaunchApp2" | "LaunchMail"
+        | "ContextMenu" | "Help" => true,
         _ => false,
     }
 }
@@ -194,6 +215,20 @@ mod tests {
     }
 
     #[test]
+    fn numpad_key_display_adds_space() {
+        assert_eq!(Hotkey::simple("Numpad5").display(), "Numpad 5");
+        assert_eq!(Hotkey::simple("NumpadEnter").display(), "Numpad Enter");
+        let chord = Hotkey {
+            ctrl: true,
+            shift: false,
+            alt: false,
+            mac_cmd: false,
+            key: "Numpad0".to_owned(),
+        };
+        assert_eq!(chord.display(), "Ctrl+Numpad 0");
+    }
+
+    #[test]
     fn win_key_alone_is_not_treated_as_safe_typing() {
         let hotkey = Hotkey {
             ctrl: false,
@@ -218,6 +253,10 @@ mod tests {
             "F1",
             "F6",
             "F24",
+            "Up",
+            "Down",
+            "Left",
+            "Right",
             "ArrowUp",
             "ArrowDown",
             "ArrowLeft",

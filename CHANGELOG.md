@@ -1,5 +1,39 @@
 # Changelog
 
+## [v0.1.5] — 2026-12-29
+
+### Added
+- **Opt-in update check (`src/update.rs`, Issue #1):** added a background GitHub Releases update check with a Settings toggle (**off by default**), a manual **Check for updates now** button, and a dismissible banner linking to the latest release page (no auto-download or self-replacement).
+  - **24-hour throttle & persisted dismissal:** automatic checks run at most once every 24 hours (`last_update_check`, stamped only on success so offline failures retry next launch; clock skew resets the throttle). Dismissing a banner persists `dismissed_update_version` so it stays hidden for that release even if Settings is open.
+  - **Design rationale:**
+    - *Default off + manual button:* keeps the app's first outbound network call strictly opt-in while still allowing one-click manual checks.
+    - *`ureq` (`rustls-no-provider` + `ring` + `rustls-webpki-roots`, `json` only):* chosen over `reqwest`/async runtimes and `aws-lc-rs`/OpenSSL/SChannel to keep the build small, cross-platform, and free of `cmake`/`aws-lc-sys` while reusing the existing `serde_json` dependency.
+    - *3-integer version comparison:* avoids adding a `semver` crate dependency; handles leading `v` and prerelease/build suffixes cleanly.
+    - *Hardcoded releases URL & 5s timeout:* opens `https://github.com/IAmThroot/Open-Soundboard/releases/latest` directly instead of trusting a URL from the network payload, sends the required `User-Agent` header with no telemetry or identifiers, and polls in `logic()` with `ctx.request_repaint()`.
+- **Per-board accent colors:** added `#[serde(default)] color: Option<u8>` on `Board` (7-color dark-mode palette in `src/theme.rs`, zero `STATE_VERSION` bump) with 28 px tooltipped swatches in **… → Rename / color**. Colors the active sidebar bar and soft tint, inactive dots (only when a color is chosen), board title underline, circular Play button, and recording card/badge.
+- **Typing warnings toggle:** added **Warn before binding plain typing keys** in Settings (`#[serde(default = "default_true")] warn_typing_hotkeys: bool`, default on) to skip both the confirmation dialog and risky-key toast when disabled.
+- **Local diagnostic logs (`src/logging.rs`):** added rotating log files (`open-soundboard.log`, 1 MB × 3 files) under the app data `logs/` folder with human-readable UTC timestamps and an **Open logs folder** button in Settings. Logs stay strictly local and contain no audio data.
+- **CI & release hygiene:** pinned GitHub Actions to verified full commit SHAs, added least-privilege `permissions: contents: read` to CI, added `.github/dependabot.yml` (weekly Cargo + Actions), and added `SHA256SUMS.txt` generation and release attachment in `release.yml`.
+
+### Changed
+- **Sound card redesign:** replaced full-width Play buttons with left-docked circular Play/Stop buttons alongside the sound name and duration/volume metadata, tightened tile height (`220 × 108`), and styled hotkeys as text-sized `kbd` keycap chips (dashed border when unbound).
+- **Custom sidebar rows:** active boards use a soft accent tint and 3 px left bar with right-aligned sound counts and a full-width **+ New board** button.
+- **Separate top-row & numpad hotkeys:** removed automatic twin registration so top-row digits and numpad keys (`1` vs `Numpad 1`, `Minus` vs `Numpad -`, etc.) can be bound independently on Windows.
+- **Validation & ID hardening:** applied finite-value checks to master volume, enforced limits of 50 boards / 150 sounds per board / 64-char board names / 256-char sound names at both load time and creation/import/recording time, bounds-checked board colors, validated hotkeys and legacy v1 migrations through `sanitize_state()`, switched both `config::next_*_id` and runtime `alloc_id()` to overflow-safe lookup, and cleaned up orphan `import-…` directories if import is rejected at the board limit.
+- **Docs:** rewrote `README.md` to cover v0.1.5 features, SHA-256 verification, fresh install vs upgrade guidance, opt-in update checks, and troubleshooting.
+
+### Fixed
+- **Numpad capture & display on Windows:** added `hotkey::refine_captured_key()` using `physical_key` and `GetKeyState`/`GetAsyncKeyState` to distinguish numpad digits and operators (`Numpad 0`–`Numpad 9`, `Numpad +`, `Numpad -`, `Numpad /`, `Numpad .`) despite `egui-winit` collapsing them into main-keyboard keys. Formatted numpad labels with spaces (`Numpad 5`, `Ctrl+Numpad 5`).
+- **Arrow keys misclassified as typing:** added egui's `"Up"`, `"Down"`, `"Left"`, and `"Right"` labels to `is_safe_standalone_key()` so standalone arrow keys no longer trigger spurious typing warnings.
+- **Volume slider drag spam:** added `HotkeyCommand::UpdateSlotVolume` to update live routing volume in place without unregistering OS hotkeys, and collapsed slider drags into a single undo checkpoint.
+- **Capture-start suspend race:** added a shared `AtomicBool` (`hotkey_suspended`) checked immediately before dispatching hotkey presses so keys pressed right after clicking a badge do not trigger playback.
+- **Mapped-code hotkey collisions:** added `hotkey::hotkeys_overlap()` (comparing mapped `GlobalKey` IDs) for Stop-All clash checks and per-board duplicate checks, catching aliases like `Plus` vs `NumpadAdd` and `Equals` vs `Equal`.
+- **Recording warnings:** dropped-chunk warnings are now always appended when `dropped_chunks > 0`, including on capped or stream-died takes.
+- **Log rotation recovery:** failed log reopen after rotation no longer permanently disables file logging or resets size to `0`.
+
+### Tests
+- Added unit tests for `update.rs`, `poll_update()`, `logging.rs` rotation, `config.rs` validation/limits/overflow/color-bounds, `board_bundle.rs` oversized/sanitized imports, zero-byte and 4-channel 22.05 kHz waveforms, `numpad_and_top_row_keys_are_distinct`, `numpad_and_top_row_route_independently`, `hotkeys_overlap_detects_mapped_aliases`, `numpad_key_display_adds_space`, and `typing_warnings_toggle_controls_confirm_dialog`.
+
 ## [v0.1.4] — 2026-11-17
 
 ### User experience
@@ -12,7 +46,6 @@
 
 ### Limits
 - Undo keeps up to 20 snapshots for the current session. Bundles allow up to 64 MB of audio and up to 256 MB encoded size.
-
 
 ## [v0.1.3] — 2026-10-31
 
@@ -67,8 +100,8 @@
 - **README:** fixed inaccurate claims about per-board volume sliders and an `Esc`-default stop key; updated download links for v0.1.1.
 - **Tests:** added unit tests for `app.rs` helpers (`fmt_time`, `ellipsize`, `shorten_device`, `trim_spec_for`), model `looks_like_typing`, and config stop-key clash handling on any board.
 
-[v0.1.2]: https://github.com/IAmThroot/Open-Soundboard/releases/tag/v0.1.2
-[v0.1.1]: https://github.com/IAmThroot/Open-Soundboard/releases/tag/v0.1.1
-
+[v0.1.5]: https://github.com/IAmThroot/Open-Soundboard/releases/tag/v0.1.5
 [v0.1.4]: https://github.com/IAmThroot/Open-Soundboard/releases/tag/v0.1.4
 [v0.1.3]: https://github.com/IAmThroot/Open-Soundboard/releases/tag/v0.1.3
+[v0.1.2]: https://github.com/IAmThroot/Open-Soundboard/releases/tag/v0.1.2
+[v0.1.1]: https://github.com/IAmThroot/Open-Soundboard/releases/tag/v0.1.1

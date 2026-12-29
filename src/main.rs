@@ -8,15 +8,17 @@ mod devices;
 mod hotkey;
 mod icon_art;
 mod instance;
+mod logging;
 mod model;
 mod paths;
 mod record;
 mod theme;
 mod tray;
+mod update;
 mod waveform;
 
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    logging::init();
 
     // Held for the whole run; the lock is released by the OS on exit.
     let _instance = match instance::acquire() {

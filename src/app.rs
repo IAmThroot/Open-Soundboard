@@ -23,8 +23,8 @@ use crate::waveform::{build_waveform, Waveform};
 
 const PREVIEW_TRIM_ID: SlotId = u64::MAX - 2;
 
-const SLOT_W: f32 = 200.0;
-const SLOT_H: f32 = 156.0;
+const SLOT_W: f32 = 220.0;
+const SLOT_H: f32 = 108.0;
 const SLOT_PAD: f32 = 12.0;
 const SLOT_GAP: f32 = 12.0;
 
@@ -113,6 +113,8 @@ pub struct SoundboardApp {
     hotkey_tx: Sender<HotkeyCommand>,
     hotkey_rx: Receiver<HotkeyEvent>,
     hotkey_state: HotkeyBackendState,
+    hotkey_suspended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    volume_drag_slot: Option<SlotId>,
 
     record_tx: Sender<RecordCommand>,
     record_rx: Receiver<RecordMessage>,
@@ -168,6 +170,13 @@ pub struct SoundboardApp {
     tray: Option<Tray>,
 
     close_to_tray: bool,
+    warn_typing_hotkeys: bool,
+    check_for_updates: bool,
+    last_update_check: Option<u64>,
+    dismissed_update_version: Option<String>,
+    update_rx: Option<Receiver<crate::update::UpdateStatus>>,
+    available_update: Option<String>,
+    update_status_note: Option<String>,
 
     settings_open: bool,
     recorder_open: bool,
@@ -317,6 +326,7 @@ enum BoardDialog {
     Rename {
         id: BoardId,
         name: String,
+        color: Option<u8>,
         focused: bool,
     },
     Delete {
@@ -360,6 +370,10 @@ impl SoundboardApp {
         let mut mic_devices = crate::devices::list_input_devices();
         let mut mic_device = SYSTEM_DEFAULT_LABEL.to_owned();
         let mut close_to_tray = false;
+        let mut warn_typing_hotkeys = true;
+        let mut check_for_updates = false;
+        let mut last_update_check: Option<u64> = None;
+        let mut dismissed_update_version: Option<String> = None;
 
         let mut boards: Vec<Board> = vec![Board::empty(1, "My Sounds")];
         let mut active_board: BoardId = 1;
@@ -379,6 +393,10 @@ impl SoundboardApp {
                     output_device = saved_device;
                 }
                 close_to_tray = saved.close_to_tray;
+                warn_typing_hotkeys = saved.warn_typing_hotkeys;
+                check_for_updates = saved.check_for_updates;
+                last_update_check = saved.last_update_check;
+                dismissed_update_version = saved.dismissed_update_version;
                 if let Some(saved_mic) = saved.input_device_name {
                     if !mic_devices.contains(&saved_mic) {
                         mic_devices.insert(1, saved_mic.clone());
@@ -400,7 +418,12 @@ impl SoundboardApp {
         let (audio_tx, audio_rx) =
             spawn_audio_engine(output_device.clone(), volume, cc.egui_ctx.clone());
 
-        let (hotkey_tx, hotkey_rx) = spawn_hotkey_thread(audio_tx.clone(), cc.egui_ctx.clone());
+        let hotkey_suspended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (hotkey_tx, hotkey_rx) = spawn_hotkey_thread(
+            audio_tx.clone(),
+            cc.egui_ctx.clone(),
+            hotkey_suspended.clone(),
+        );
 
         let (record_tx, record_rx) = spawn_recorder(cc.egui_ctx.clone());
 
@@ -420,6 +443,8 @@ impl SoundboardApp {
             hotkey_tx,
             hotkey_rx,
             hotkey_state: HotkeyBackendState::Starting,
+            hotkey_suspended,
+            volume_drag_slot: None,
             record_tx,
             record_rx,
             mic_session: None,
@@ -452,6 +477,13 @@ impl SoundboardApp {
             notified_rejected_hotkeys: HashSet::new(),
             tray: Tray::new(&cc.egui_ctx),
             close_to_tray,
+            warn_typing_hotkeys,
+            check_for_updates,
+            last_update_check,
+            dismissed_update_version,
+            update_rx: None,
+            available_update: None,
+            update_status_note: None,
             settings_open: false,
             recorder_open: false,
             search: String::new(),
@@ -468,6 +500,15 @@ impl SoundboardApp {
                 ToastKind::Warn,
                 "Warning: Existing config could not be read. Saving is disabled to protect your files.",
             );
+        }
+
+        if app.check_for_updates
+            && crate::update::should_check_now(
+                app.last_update_check,
+                crate::update::current_unix_secs(),
+            )
+        {
+            app.start_update_check(false);
         }
 
         app.push_hotkey_rebuild();
@@ -587,13 +628,175 @@ impl SoundboardApp {
                         );
                     }
                 }
+                ui.separator();
+                if ui
+                    .checkbox(
+                        &mut self.warn_typing_hotkeys,
+                        "Warn before binding plain typing keys",
+                    )
+                    .changed()
+                {
+                    self.mark_dirty();
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Shows a confirmation when binding a standalone letter, digit, or \
+                             symbol without Ctrl or Alt.",
+                        )
+                        .size(11.5)
+                        .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.separator();
+                if ui
+                    .checkbox(
+                        &mut self.check_for_updates,
+                        "Check for updates on startup",
+                    )
+                    .changed()
+                {
+                    self.mark_dirty();
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Off by default. When enabled, sends at most one request per 24 hours \
+                             to GitHub’s releases API. No identifiers or telemetry are sent.",
+                        )
+                        .size(11.5)
+                        .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.horizontal(|ui| {
+                    let checking = self.update_rx.is_some();
+                    let label = if checking {
+                        "Checking…"
+                    } else {
+                        "Check for updates now"
+                    };
+                    if ui.add_enabled(!checking, Button::new(label)).clicked() {
+                        self.start_update_check(true);
+                    }
+                    if let Some(note) = &self.update_status_note {
+                        ui.label(RichText::new(note).size(11.5).color(theme::MUTED));
+                    }
+                });
+                ui.separator();
+                if ui.button("Open logs folder").clicked() {
+                    if let Err(err) = crate::logging::open_logs_folder() {
+                        self.toast(ToastKind::Warn, err);
+                    }
+                }
             });
         self.settings_open = open;
     }
 
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        if manual {
+            self.update_status_note = Some("Checking…".to_owned());
+        } else {
+            self.update_status_note = None;
+        }
+        self.update_rx = Some(crate::update::spawn_check(self.ctx.clone()));
+    }
+
+    fn poll_update(&mut self) -> bool {
+        let Some(rx) = &self.update_rx else {
+            return false;
+        };
+        let status = match rx.try_recv() {
+            Ok(status) => status,
+            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                return false;
+            }
+        };
+        self.update_rx = None;
+        match status {
+            crate::update::UpdateStatus::Available(version) => {
+                self.last_update_check = Some(crate::update::current_unix_secs());
+                self.mark_dirty();
+                let dismissed = self.dismissed_update_version.as_deref() == Some(version.as_str());
+                self.update_status_note = Some(format!("Version {version} is available."));
+                if !dismissed {
+                    self.available_update = Some(version);
+                }
+            }
+            crate::update::UpdateStatus::UpToDate => {
+                self.last_update_check = Some(crate::update::current_unix_secs());
+                self.mark_dirty();
+                self.available_update = None;
+                self.update_status_note = Some("You are up to date.".to_owned());
+            }
+            crate::update::UpdateStatus::Failed(err) => {
+                log::debug!("Update check failed: {err}");
+                // Keep automatic startup checks silent when offline, and do not
+                // stamp last_update_check so the next launch can retry.
+                if self.settings_open {
+                    self.update_status_note = Some("Could not check for updates.".to_owned());
+                }
+            }
+        }
+        true
+    }
+
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(version) = self.available_update.clone() else {
+            return;
+        };
+        let mut dismiss = false;
+        egui::Panel::top("update_banner")
+            .frame(
+                Frame::NONE
+                    .fill(theme::ACCENT_SOFT)
+                    .inner_margin(Margin::symmetric(18, 8)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Open Soundboard {version} is available"))
+                            .size(12.5)
+                            .color(theme::TEXT),
+                    );
+                    ui.hyperlink_to("View release →", crate::update::RELEASES_URL);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("Dismiss")
+                            .on_hover_text("Hide this notice for this version")
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        if dismiss {
+            self.dismissed_update_version = Some(version);
+            self.available_update = None;
+            self.mark_dirty();
+        }
+    }
+
     fn alloc_id(&mut self) -> SlotId {
-        let id = self.next_slot_id;
-        self.next_slot_id = id.saturating_add(1);
+        let id = if self.next_slot_id == 0
+            || self
+                .boards
+                .iter()
+                .flat_map(|b| &b.slots)
+                .any(|s| s.id == self.next_slot_id)
+        {
+            config::next_slot_id(&self.boards)
+        } else {
+            self.next_slot_id
+        };
+        self.next_slot_id = id.checked_add(1).unwrap_or(0);
         id
     }
 
@@ -636,7 +839,7 @@ impl SoundboardApp {
         self.checkpoint();
         let display = hotkey.display();
         debug!("Hotkey stored: slot={id} key={display}.");
-        let risky = hotkey.looks_like_typing();
+        let risky = self.warn_typing_hotkeys && hotkey.looks_like_typing();
         let old_key = self.find_slot_mut(id).and_then(|s| {
             let old = s.hotkey.take();
             s.hotkey = Some(hotkey);
@@ -662,6 +865,8 @@ impl SoundboardApp {
             self.suspend_hotkey_grabs();
             return;
         }
+        self.hotkey_suspended
+            .store(false, std::sync::atomic::Ordering::Release);
         self.rejected_hotkeys.clear();
         let mut bindings: Vec<HotkeyBinding> = self
             .active()
@@ -713,6 +918,16 @@ impl SoundboardApp {
     }
 
     fn add_board(&mut self) {
+        if self.boards.len() >= config::MAX_BOARDS {
+            self.toast(
+                ToastKind::Warn,
+                format!(
+                    "Board limit reached ({}). Delete a board first.",
+                    config::MAX_BOARDS
+                ),
+            );
+            return;
+        }
         self.checkpoint();
         let mut n = self.boards.len() + 1;
         loop {
@@ -785,6 +1000,8 @@ impl SoundboardApp {
 
     fn suspend_hotkey_grabs(&self) {
         debug!("Suspending all OS grabs while recording.");
+        self.hotkey_suspended
+            .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.hotkey_tx.send(HotkeyCommand::Rebuild(Vec::new()));
     }
 
@@ -798,7 +1015,11 @@ impl SoundboardApp {
             return;
         }
 
-        if self.stop_hotkey.as_ref() == Some(&hotkey) {
+        if self
+            .stop_hotkey
+            .as_ref()
+            .is_some_and(|stop| crate::hotkey::hotkeys_overlap(stop, &hotkey))
+        {
             debug!(
                 "Bind refused (stop key): slot={id} key={}",
                 hotkey.display()
@@ -818,10 +1039,15 @@ impl SoundboardApp {
             .active()
             .slots
             .iter()
-            .find(|s| s.id != id && s.hotkey.as_ref() == Some(&hotkey))
+            .find(|s| {
+                s.id != id
+                    && s.hotkey
+                        .as_ref()
+                        .is_some_and(|h| crate::hotkey::hotkeys_overlap(h, &hotkey))
+            })
             .map(|s| (s.id, s.name.clone()));
 
-        if clash.is_none() && !hotkey.looks_like_typing() {
+        if clash.is_none() && (!self.warn_typing_hotkeys || !hotkey.looks_like_typing()) {
             debug!("Bind set directly: slot={id} key={}", hotkey.display());
             self.set_hotkey(id, hotkey);
             return;
@@ -860,12 +1086,11 @@ impl SoundboardApp {
             return;
         }
 
-        if let Some(owner) = self
-            .boards
-            .iter()
-            .flat_map(|b| b.slots.iter())
-            .find(|s| s.hotkey.as_ref() == Some(&hotkey))
-        {
+        if let Some(owner) = self.boards.iter().flat_map(|b| b.slots.iter()).find(|s| {
+            s.hotkey
+                .as_ref()
+                .is_some_and(|h| crate::hotkey::hotkeys_overlap(h, &hotkey))
+        }) {
             let name = owner.name.clone();
             self.toast(
                 ToastKind::Warn,
@@ -878,7 +1103,7 @@ impl SoundboardApp {
         }
 
         let display = hotkey.display();
-        let risky = hotkey.looks_like_typing();
+        let risky = self.warn_typing_hotkeys && hotkey.looks_like_typing();
         debug!("Stop key stored: key={display} (risky={risky}).");
         self.stop_hotkey = Some(hotkey);
         self.push_hotkey_rebuild();
@@ -1098,6 +1323,16 @@ impl SoundboardApp {
         if self.bundle_job.is_some() {
             return;
         }
+        if import && self.boards.len() >= config::MAX_BOARDS {
+            self.toast(
+                ToastKind::Warn,
+                format!(
+                    "Cannot import: board limit reached ({}).",
+                    config::MAX_BOARDS
+                ),
+            );
+            return;
+        }
         let dialog = rfd::FileDialog::new().add_filter("Soundboard bundle", &["osboard"]);
         let path = if import {
             dialog.pick_file()
@@ -1133,6 +1368,30 @@ impl SoundboardApp {
                 self.bundle_job = None;
                 match result {
                     Ok(Some(mut board)) => {
+                        if self.boards.len() >= config::MAX_BOARDS {
+                            if let Some(dir) = board
+                                .slots
+                                .first()
+                                .and_then(|s| s.file_path.as_ref())
+                                .and_then(|p| p.parent())
+                            {
+                                if dir
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.starts_with("import-"))
+                                {
+                                    let _ = std::fs::remove_dir_all(dir);
+                                }
+                            }
+                            self.toast(
+                                ToastKind::Warn,
+                                format!(
+                                    "Cannot import: board limit reached ({}).",
+                                    config::MAX_BOARDS
+                                ),
+                            );
+                            return;
+                        }
                         self.checkpoint();
                         board.id = self.alloc_board_id();
                         for slot in &mut board.slots {
@@ -1163,12 +1422,14 @@ impl SoundboardApp {
             return;
         };
         let name = board.name.clone();
+        let color = board.color;
         let sounds = board.slots.len();
         ui.menu_button("…", |ui| {
-            if ui.button("Rename board").clicked() {
+            if ui.button("Rename / color").clicked() {
                 self.board_dialog = Some(BoardDialog::Rename {
                     id,
                     name: name.clone(),
+                    color,
                     focused: false,
                 });
                 ui.close();
@@ -1204,29 +1465,95 @@ impl SoundboardApp {
             });
         } else {
             egui::Panel::left("boards_sidebar")
-                .exact_size(176.0)
+                .exact_size(188.0)
                 .frame(Frame::NONE.fill(theme::PANEL).inner_margin(12))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("BOARDS").small().color(theme::MUTED));
-                    if ui.button("+ New board").clicked() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("BOARDS").small().strong().color(theme::MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(self.boards.len().to_string())
+                                    .small()
+                                    .color(theme::MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(2.0);
+                    let new_width = ui.available_width();
+                    if ui
+                        .add_sized(
+                            [new_width, 30.0],
+                            Button::new(RichText::new("+  New board").color(theme::TEXT))
+                                .fill(theme::BG_SOFT)
+                                .stroke(Stroke::new(1.0, theme::BORDER)),
+                        )
+                        .clicked()
+                    {
                         self.add_board();
                     }
-                    ui.separator();
+                    ui.add_space(8.0);
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        let boards: Vec<_> =
-                            self.boards.iter().map(|b| (b.id, b.name.clone())).collect();
-                        for (id, name) in boards {
+                        let boards: Vec<_> = self
+                            .boards
+                            .iter()
+                            .map(|b| (b.id, b.name.clone(), b.color, b.slots.len()))
+                            .collect();
+                        let row_width = ui.available_width();
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (id, name, color, count) in boards {
                             ui.push_id(id, |ui| {
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .add_sized(
-                                            [108.0, 32.0],
-                                            egui::Button::new(ellipsize(&name, 16))
-                                                .selected(id == self.active_board),
-                                        )
-                                        .on_hover_text(&name)
-                                        .clicked()
-                                    {
+                                    let active = id == self.active_board;
+                                    let accent = theme::board_accent(color);
+                                    let label_width = (row_width - 34.0).max(40.0);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(label_width, 34.0),
+                                        Sense::click(),
+                                    );
+                                    if active || resp.hovered() {
+                                        let fill = if active {
+                                            theme::board_soft(accent)
+                                        } else {
+                                            theme::BG_SOFT
+                                        };
+                                        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+                                    }
+                                    if active {
+                                        let bar = egui::Rect::from_min_size(
+                                            rect.min,
+                                            Vec2::new(3.0, rect.height()),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar,
+                                            CornerRadius::same(2),
+                                            accent,
+                                        );
+                                    } else if color.is_some() {
+                                        // Colored dot only when a board has a custom accent.
+                                        ui.painter().circle_filled(
+                                            egui::pos2(rect.left() + 7.0, rect.center().y),
+                                            2.5,
+                                            accent,
+                                        );
+                                    }
+                                    let center_y = rect.center().y;
+                                    let text_color =
+                                        if active { theme::TEXT } else { theme::MUTED };
+                                    ui.painter().text(
+                                        egui::pos2(rect.left() + 14.0, center_y),
+                                        Align2::LEFT_CENTER,
+                                        ellipsize(&name, 20),
+                                        egui::FontId::proportional(13.5),
+                                        text_color,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(rect.right() - 8.0, center_y),
+                                        Align2::RIGHT_CENTER,
+                                        count.to_string(),
+                                        egui::FontId::proportional(11.0),
+                                        theme::MUTED,
+                                    );
+                                    if resp.on_hover_text(&name).clicked() {
                                         self.switch_board(id);
                                     }
                                     self.board_menu(ui, id);
@@ -1247,11 +1574,18 @@ impl SoundboardApp {
             )
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
+                    let accent = theme::board_accent(self.active().color);
+                    let heading = ui.label(
                         RichText::new(ellipsize(&self.active().name, 28))
                             .size(21.0)
                             .strong(),
                     );
+                    let underline = egui::Rect::from_min_size(
+                        egui::pos2(heading.rect.left(), heading.rect.bottom() + 2.0),
+                        Vec2::new(heading.rect.width().min(64.0), 2.5),
+                    );
+                    ui.painter()
+                        .rect_filled(underline, CornerRadius::same(2), accent);
                     ui.label(
                         RichText::new(format!("{} sounds", self.active().slots.len()))
                             .color(theme::MUTED),
@@ -1485,6 +1819,7 @@ impl SoundboardApp {
                     }
                     let tile_width = (avail - SLOT_GAP * (columns - 1) as f32) / columns as f32;
 
+                    let accent = theme::board_accent(self.active().color);
                     for row in indices.chunks(columns) {
                         ui.horizontal(|ui| {
                             for &idx in row {
@@ -1500,7 +1835,8 @@ impl SoundboardApp {
                                     let action = ui
                                         .push_id(slot.id, |ui| {
                                             draw_slot(
-                                                ui, slot, playing, recording, rejected, tile_width,
+                                                ui, slot, playing, recording, rejected, accent,
+                                                tile_width,
                                             )
                                         })
                                         .inner;
@@ -1586,13 +1922,18 @@ impl SoundboardApp {
     }
 
     fn board_dialogs(&mut self, ctx: &egui::Context) {
-        let mut save_rename: Option<(BoardId, String)> = None;
+        let mut save_rename: Option<(BoardId, String, Option<u8>)> = None;
         let mut close = false;
         let mut do_delete: Option<BoardId> = None;
 
         match &mut self.board_dialog {
             None => return,
-            Some(BoardDialog::Rename { id, name, focused }) => {
+            Some(BoardDialog::Rename {
+                id,
+                name,
+                color,
+                focused,
+            }) => {
                 let id = *id;
                 egui::Window::new("rename_board")
                     .title_bar(false)
@@ -1601,7 +1942,7 @@ impl SoundboardApp {
                     .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         ui.set_max_width(280.0);
-                        ui.label(RichText::new("Rename board").strong().color(theme::TEXT));
+                        ui.label(RichText::new("Edit board").strong().color(theme::TEXT));
                         ui.add_space(8.0);
                         let input = ui.add_sized(
                             [260.0, 28.0],
@@ -1614,9 +1955,36 @@ impl SoundboardApp {
                         let enter = (input.has_focus() || input.lost_focus())
                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         ui.add_space(8.0);
+                        ui.label(RichText::new("Accent color").size(11.5).color(theme::MUTED));
+                        ui.horizontal(|ui| {
+                            for (idx, &swatch) in theme::BOARD_COLORS.iter().enumerate() {
+                                let selected = color.unwrap_or(0) as usize == idx;
+                                let label = theme::BOARD_COLOR_NAMES
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or("Color");
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                ui.painter().circle_filled(rect.center(), 10.0, swatch);
+                                if selected || resp.has_focus() {
+                                    ui.painter().circle_stroke(
+                                        rect.center(),
+                                        12.5,
+                                        Stroke::new(2.0, Color32::WHITE),
+                                    );
+                                }
+                                let resp = resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(label);
+                                if resp.clicked() {
+                                    *color = Some(idx as u8);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui.button("Save").clicked() || enter {
-                                save_rename = Some((id, name.clone()));
+                                save_rename = Some((id, name.clone(), *color));
                             }
                             if ui.button("Cancel").clicked() {
                                 close = true;
@@ -1666,18 +2034,21 @@ impl SoundboardApp {
         if close {
             self.board_dialog = None;
         }
-        if let Some((id, name)) = save_rename {
+        if let Some((id, name, color)) = save_rename {
             self.checkpoint();
             let name = name.trim().to_owned();
             if name.is_empty() {
                 self.toast(ToastKind::Warn, "A board needs a name.");
             } else {
+                let name =
+                    config::sanitize_name(&name, config::MAX_BOARD_NAME_CHARS, "Untitled Board");
                 if let Some(board) = self.boards.iter_mut().find(|b| b.id == id) {
                     board.name = name.clone();
+                    board.color = color;
                 }
                 self.board_dialog = None;
                 self.mark_dirty();
-                self.toast(ToastKind::Good, format!("Board renamed to “{name}”."));
+                self.toast(ToastKind::Good, format!("Board updated: “{name}”."));
             }
         }
         if let Some(id) = do_delete {
@@ -1697,6 +2068,7 @@ impl SoundboardApp {
             for event in &input.events {
                 if let egui::Event::Key {
                     key,
+                    physical_key,
                     pressed: true,
                     repeat: false,
                     modifiers,
@@ -1708,7 +2080,8 @@ impl SoundboardApp {
                         break;
                     }
 
-                    if is_modifier_key(*key) {
+                    let effective = physical_key.unwrap_or(*key);
+                    if is_modifier_key(*key) || is_modifier_key(effective) {
                         continue;
                     }
                     captured = Some(Hotkey {
@@ -1716,7 +2089,7 @@ impl SoundboardApp {
                         shift: modifiers.shift,
                         alt: modifiers.alt,
                         mac_cmd: modifiers.mac_cmd,
-                        key: key.name().to_string(),
+                        key: crate::hotkey::refine_captured_key(effective.name()),
                     });
                     break;
                 }
@@ -1937,6 +2310,10 @@ impl SoundboardApp {
             input_device_name: (self.mic_device != SYSTEM_DEFAULT_LABEL)
                 .then(|| self.mic_device.clone()),
             close_to_tray: self.close_to_tray,
+            warn_typing_hotkeys: self.warn_typing_hotkeys,
+            check_for_updates: self.check_for_updates,
+            last_update_check: self.last_update_check,
+            dismissed_update_version: self.dismissed_update_version.clone(),
             volume: self.volume,
             stop_hotkey: self.stop_hotkey.clone(),
             boards: self.boards.clone(),
@@ -2094,31 +2471,61 @@ impl SoundboardApp {
                     stream_died,
                 } => {
                     self.checkpoint();
-                    let name = Self::display_name_for(&path);
+                    let name = config::sanitize_name(
+                        &Self::display_name_for(&path),
+                        config::MAX_SOUND_NAME_CHARS,
+                        "Untitled Sound",
+                    );
                     let id = self.alloc_id();
-                    let mut slot = SoundSlot::with_file(id, name.clone(), path);
+                    let mut slot = SoundSlot::with_file(id, name.clone(), path.clone());
                     slot.duration_secs = Some(duration_secs);
 
-                    let board_name = match self.boards.iter().find(|b| b.id == target_board) {
-                        Some(board) => board.name.clone(),
-                        None => self.active().name.clone(),
-                    };
-                    if let Some(board) = self.boards.iter_mut().find(|b| b.id == target_board) {
-                        board.slots.push(slot);
+                    let dest_id = if self.boards.iter().any(|b| b.id == target_board) {
+                        target_board
                     } else {
-                        // The original board was deleted while recording; keep
-                        // the take rather than throwing it away.
-                        self.active_mut().slots.push(slot);
+                        self.active_board
+                    };
+                    let board_name = self
+                        .boards
+                        .iter()
+                        .find(|b| b.id == dest_id)
+                        .map(|b| b.name.clone())
+                        .unwrap_or_default();
+                    let board_full = self
+                        .boards
+                        .iter()
+                        .find(|b| b.id == dest_id)
+                        .is_some_and(|b| b.slots.len() >= config::MAX_SOUNDS_PER_BOARD);
+                    if board_full {
+                        self.toast(
+                            ToastKind::Warn,
+                            format!(
+                                "Recording saved to {}, but “{board_name}” is at the {}-sound limit.",
+                                path.display(),
+                                config::MAX_SOUNDS_PER_BOARD
+                            ),
+                        );
+                        continue;
+                    }
+                    if let Some(board) = self.boards.iter_mut().find(|b| b.id == dest_id) {
+                        board.slots.push(slot);
                     }
                     self.mark_dirty();
 
                     let seconds = format!("{duration_secs:.1}s");
+                    let dropped_note = if dropped_chunks > 0 {
+                        format!(
+                            " ({dropped_chunks} audio chunk(s) were dropped — it may have gaps)"
+                        )
+                    } else {
+                        String::new()
+                    };
                     if capped {
                         self.toast(
                             ToastKind::Warn,
                             format!(
                                 "Reached the 10-minute limit — saved {seconds} as “{name}” on \
-                                 “{board_name}”."
+                                 “{board_name}”{dropped_note}."
                             ),
                         );
                     } else if stream_died {
@@ -2126,7 +2533,7 @@ impl SoundboardApp {
                             ToastKind::Warn,
                             format!(
                                 "The microphone stopped early — kept {seconds} as “{name}” on \
-                                 “{board_name}”."
+                                 “{board_name}”{dropped_note}."
                             ),
                         );
                     } else if dropped_chunks > 0 {
@@ -2203,12 +2610,17 @@ impl SoundboardApp {
                 }
             }
             SlotAction::Volume(id, volume) => {
-                self.checkpoint();
+                if self.volume_drag_slot != Some(id) {
+                    self.checkpoint();
+                    self.volume_drag_slot = Some(id);
+                }
                 if let Some(slot) = self.find_slot_mut(id) {
                     slot.volume = volume;
                 }
                 self.send(AudioCommand::SetSlotVolume(id, volume));
-                self.push_hotkey_rebuild();
+                let _ = self
+                    .hotkey_tx
+                    .send(HotkeyCommand::UpdateSlotVolume(id, volume));
                 self.mark_dirty();
             }
             SlotAction::Play(id) => {
@@ -2667,18 +3079,45 @@ impl SoundboardApp {
             self.toast(ToastKind::Warn, "No supported audio files selected.");
             return;
         }
+        let remaining = config::MAX_SOUNDS_PER_BOARD.saturating_sub(self.active().slots.len());
+        if remaining == 0 {
+            self.toast(
+                ToastKind::Warn,
+                format!(
+                    "Sound limit reached ({}) on this board.",
+                    config::MAX_SOUNDS_PER_BOARD
+                ),
+            );
+            return;
+        }
         self.checkpoint();
+        let skipped = paths.len().saturating_sub(remaining);
+        let paths: Vec<_> = paths.into_iter().take(remaining).collect();
         let count = paths.len();
         for path in paths {
             let id = self.alloc_id();
-            let name = Self::display_name_for(&path);
+            let name = config::sanitize_name(
+                &Self::display_name_for(&path),
+                config::MAX_SOUND_NAME_CHARS,
+                "Untitled Sound",
+            );
             self.active_mut()
                 .slots
                 .push(SoundSlot::with_file(id, name, path));
         }
         self.search.clear();
         self.mark_dirty();
-        self.toast(ToastKind::Good, format!("Added {count} sounds."));
+        if skipped > 0 {
+            self.toast(
+                ToastKind::Warn,
+                format!(
+                    "Added {count} sounds (skipped {skipped} — {} per board max).",
+                    config::MAX_SOUNDS_PER_BOARD
+                ),
+            );
+        } else {
+            self.toast(ToastKind::Good, format!("Added {count} sounds."));
+        }
     }
 
     fn add_sound_via_picker(&mut self) {
@@ -2762,6 +3201,7 @@ impl eframe::App for SoundboardApp {
         let mut actions: Vec<SlotAction> = Vec::new();
 
         self.top_bar(ui);
+        self.update_banner(ui);
         self.status_bar(ui);
         self.master_controls(ui);
         self.navigation(ui);
@@ -2790,6 +3230,9 @@ impl eframe::App for SoundboardApp {
         if !dropped.is_empty() {
             self.import_sounds(dropped);
         }
+        if self.volume_drag_slot.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+            self.volume_drag_slot = None;
+        }
         self.poll_audio_events();
         if self.poll_hotkey_events() {
             ctx.request_repaint();
@@ -2813,6 +3256,9 @@ impl eframe::App for SoundboardApp {
         }
 
         self.poll_bundle();
+        if self.poll_update() {
+            ctx.request_repaint();
+        }
         self.check_mic_timeout();
 
         self.handle_tray(ctx);
@@ -2952,13 +3398,14 @@ fn draw_slot(
     playing: bool,
     recording: bool,
     hotkey_rejected: bool,
+    board_accent: Color32,
     width: f32,
 ) -> Option<SlotAction> {
     let mut action: Option<SlotAction> = None;
 
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, SLOT_H), Sense::hover());
 
-    let (fill, stroke) = slot_colors(ui, slot, playing, recording);
+    let (fill, stroke) = slot_colors(ui, slot, playing, recording, board_accent);
     ui.painter().rect(
         rect,
         CornerRadius::same(14),
@@ -2974,94 +3421,169 @@ fn draw_slot(
             .max_rect(inner)
             .layout(Layout::top_down(Align::Min)),
         |ui| {
+            // Top row: circular Play/Stop docked left, name + duration beside it, menu/drag right.
             ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let drag = ui
-                        .add(egui::Label::new("⠿").sense(Sense::drag()))
-                        .on_hover_text("Drag to reorder");
-                    drag.dnd_set_drag_payload(slot.id);
-                    ui.menu_button("…", |ui| {
-                        let mut gain = slot.volume;
-                        if ui
-                            .add(egui::Slider::new(&mut gain, 0.0..=1.0).text("Volume"))
-                            .changed()
-                        {
-                            action = Some(SlotAction::Volume(slot.id, gain));
-                        }
-                        for (label, next) in [
-                            ("Rename", SlotAction::Rename(slot.id)),
-                            ("Move earlier", SlotAction::Move(slot.id, -1)),
-                            ("Move later", SlotAction::Move(slot.id, 1)),
-                            ("Trim sound", SlotAction::Edit(slot.id)),
-                            ("Replace file", SlotAction::FindAgain(slot.id)),
-                            ("Clear hotkey", SlotAction::ClearHotkey(slot.id)),
-                            ("Remove sound", SlotAction::Remove(slot.id)),
-                        ] {
-                            if ui.button(label).clicked() {
-                                action = Some(next);
-                                ui.close();
-                            }
-                        }
+                if slot.missing {
+                    let (btn_rect, btn_resp) =
+                        ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                    ui.painter().circle_filled(
+                        btn_rect.center(),
+                        18.0,
+                        Color32::from_rgba_unmultiplied(0xdc, 0x26, 0x26, 48),
+                    );
+                    ui.painter().circle_stroke(
+                        btn_rect.center(),
+                        18.0,
+                        Stroke::new(1.5, theme::DANGER),
+                    );
+                    ui.painter().text(
+                        btn_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "!",
+                        egui::FontId::proportional(16.0),
+                        theme::DANGER,
+                    );
+                    if btn_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Missing file — click to locate it")
+                        .clicked()
+                    {
+                        action = Some(SlotAction::FindAgain(slot.id));
+                    }
+                } else {
+                    let (btn_rect, btn_resp) =
+                        ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                    let hovered = btn_resp.hovered();
+                    let radius = if hovered { 19.0 } else { 18.0 };
+                    let (circle_fill, ring) = if playing {
+                        (theme::GOOD_SOFT, Stroke::new(1.8, theme::GOOD))
+                    } else if hovered {
+                        (board_accent, Stroke::new(1.5, Color32::WHITE))
+                    } else {
+                        (board_accent, Stroke::NONE)
+                    };
+                    ui.painter()
+                        .circle_filled(btn_rect.center(), radius, circle_fill);
+                    if ring != Stroke::NONE {
+                        ui.painter().circle_stroke(btn_rect.center(), radius, ring);
+                    }
+                    let c = btn_rect.center();
+                    if playing {
+                        let sq = egui::Rect::from_center_size(c, Vec2::splat(10.0));
+                        ui.painter()
+                            .rect_filled(sq, CornerRadius::same(2), Color32::WHITE);
+                    } else {
+                        let tri = vec![
+                            egui::pos2(c.x - 4.0, c.y - 6.5),
+                            egui::pos2(c.x - 4.0, c.y + 6.5),
+                            egui::pos2(c.x + 6.5, c.y),
+                        ];
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            tri,
+                            Color32::WHITE,
+                            Stroke::NONE,
+                        ));
+                    }
+                    let tip = if playing { "Stop" } else { "Play" };
+                    if btn_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        action = Some(if playing {
+                            SlotAction::Stop(slot.id)
+                        } else {
+                            SlotAction::Play(slot.id)
+                        });
+                    }
+                }
+
+                ui.add_space(4.0);
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let drag = ui
+                                .add(egui::Label::new("⠿").sense(Sense::drag()))
+                                .on_hover_text("Drag to reorder");
+                            drag.dnd_set_drag_payload(slot.id);
+                            ui.menu_button("…", |ui| {
+                                let mut gain = slot.volume;
+                                if ui
+                                    .add(egui::Slider::new(&mut gain, 0.0..=1.0).text("Volume"))
+                                    .changed()
+                                {
+                                    action = Some(SlotAction::Volume(slot.id, gain));
+                                }
+                                for (label, next) in [
+                                    ("Rename", SlotAction::Rename(slot.id)),
+                                    ("Move earlier", SlotAction::Move(slot.id, -1)),
+                                    ("Move later", SlotAction::Move(slot.id, 1)),
+                                    ("Trim sound", SlotAction::Edit(slot.id)),
+                                    ("Replace file", SlotAction::FindAgain(slot.id)),
+                                    ("Clear hotkey", SlotAction::ClearHotkey(slot.id)),
+                                    ("Remove sound", SlotAction::Remove(slot.id)),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        action = Some(next);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(RichText::new(&slot.name).size(14.0).strong())
+                                    .truncate(),
+                            )
+                            .on_hover_text(&slot.name);
+                        });
                     });
-                    ui.add(
-                        egui::Label::new(RichText::new(&slot.name).size(15.0).strong()).truncate(),
-                    )
-                    .on_hover_text(&slot.name);
+
+                    if slot.missing {
+                        ui.label(
+                            RichText::new("Missing file")
+                                .size(11.0)
+                                .color(theme::DANGER),
+                        );
+                    } else {
+                        let meta = match slot.duration_secs {
+                            Some(secs) if (slot.volume - 1.0).abs() > 0.01 => format!(
+                                "{}  ·  {}%",
+                                fmt_time(secs),
+                                (slot.volume * 100.0).round() as i32
+                            ),
+                            Some(secs) => fmt_time(secs),
+                            None if (slot.volume - 1.0).abs() > 0.01 => {
+                                format!("{}%", (slot.volume * 100.0).round() as i32)
+                            }
+                            None => "Ready".to_owned(),
+                        };
+                        ui.label(RichText::new(meta).size(11.0).color(theme::MUTED));
+                    }
                 });
             });
 
-            ui.add_space(6.0);
+            ui.add_space(10.0);
 
             if slot.missing {
-                ui.label(
-                    RichText::new("⚠  Can't find this file")
-                        .size(12.5)
-                        .color(theme::DANGER),
-                );
-                ui.add_space(6.0);
                 let width = ui.available_width();
                 if ui
                     .add_sized(
-                        [width, 32.0],
-                        Button::new(RichText::new("Find Again").color(theme::TEXT)),
+                        [width, 28.0],
+                        Button::new(RichText::new("Find Again").size(12.0).color(theme::TEXT)),
                     )
                     .clicked()
                 {
                     action = Some(SlotAction::FindAgain(slot.id));
                 }
             } else {
-                let label = if playing { "■ Stop" } else { "▶   Play" };
-                let fill = if playing {
-                    theme::GOOD_SOFT
-                } else {
-                    theme::ACCENT
-                };
-                let width = ui.available_width();
-                if ui
-                    .add_sized(
-                        [width, 36.0],
-                        Button::new(RichText::new(label).strong().color(Color32::WHITE))
-                            .fill(fill)
-                            .corner_radius(CornerRadius::same(8)),
-                    )
-                    .clicked()
-                {
-                    action = Some(if playing {
-                        SlotAction::Stop(slot.id)
-                    } else {
-                        SlotAction::Play(slot.id)
-                    });
+                let badge = hotkey_badge(ui, slot, recording, hotkey_rejected, board_accent);
+                if recording {
+                } else if badge.clicked() {
+                    action = Some(SlotAction::StartRecording(slot.id));
+                } else if badge.secondary_clicked() && slot.hotkey.is_some() {
+                    action = Some(SlotAction::ClearHotkey(slot.id));
                 }
-            }
-
-            ui.add_space(6.0);
-
-            let badge = hotkey_badge(ui, slot, recording, hotkey_rejected);
-            if recording {
-            } else if badge.clicked() {
-                action = Some(SlotAction::StartRecording(slot.id));
-            } else if badge.secondary_clicked() && slot.hotkey.is_some() {
-                action = Some(SlotAction::ClearHotkey(slot.id));
             }
         },
     );
@@ -3080,45 +3602,99 @@ fn hotkey_badge(
     slot: &SoundSlot,
     recording: bool,
     rejected: bool,
+    board_accent: Color32,
 ) -> egui::Response {
-    let (text, fill, stroke, colour) = if recording {
-        (
-            "Press keys…  (Esc to cancel)".to_owned(),
-            theme::ACCENT_SOFT,
-            Stroke::new(1.5, theme::ACCENT),
-            theme::TEXT,
-        )
+    let (text, colour) = if recording {
+        ("Press keys…  (Esc to cancel)".to_owned(), theme::TEXT)
     } else {
         match &slot.hotkey {
-            Some(hotkey) if rejected => (
-                format!("⚠ {}", hotkey.display()),
-                theme::BG_SOFT,
-                Stroke::new(1.0, theme::WARN),
-                theme::WARN,
-            ),
-            Some(hotkey) => (
-                hotkey.display(),
-                theme::BG_SOFT,
-                Stroke::new(1.0, theme::BORDER),
-                theme::TEXT,
-            ),
-            None => (
-                "Click to set a hotkey".to_owned(),
-                theme::BG_SOFT,
-                Stroke::new(1.0, theme::BORDER),
-                theme::MUTED,
-            ),
+            Some(hotkey) if rejected => (format!("⚠ {}", hotkey.display()), theme::WARN),
+            Some(hotkey) => (hotkey.display(), theme::TEXT),
+            None => ("Set hotkey".to_owned(), theme::MUTED),
         }
     };
 
-    let response = ui.add_sized(
-        [ui.available_width(), 30.0],
-        Button::new(RichText::new(text).size(12.5).color(colour))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(8)),
-    );
+    let font = if slot.hotkey.is_some() && !recording {
+        egui::FontId::monospace(12.0)
+    } else {
+        egui::FontId::proportional(11.5)
+    };
+    let avail = ui.available_width();
+    let chip_width = if recording {
+        avail
+    } else {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.clone(), font.clone(), colour);
+        (galley.size().x + 20.0).clamp(64.0, avail)
+    };
+    let desired = Vec2::new(chip_width, 28.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = response.hovered();
 
+    let rounding = CornerRadius::same(6);
+    if recording {
+        ui.painter()
+            .rect_filled(rect, rounding, theme::board_soft(board_accent));
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            Stroke::new(1.5, board_accent),
+            egui::StrokeKind::Inside,
+        );
+    } else if let Some(_hotkey) = &slot.hotkey {
+        // Keycap (kbd) style chip with a subtle bottom lip.
+        let base_fill = if hovered {
+            Color32::from_rgb(0x2a, 0x2f, 0x3a)
+        } else {
+            Color32::from_rgb(0x1f, 0x23, 0x2c)
+        };
+        let border_color = if rejected {
+            theme::WARN
+        } else if hovered {
+            Color32::from_rgb(0x52, 0x5a, 0x6b)
+        } else {
+            theme::BORDER
+        };
+        ui.painter().rect_filled(rect, rounding, base_fill);
+        let lip = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 1.0, rect.bottom() - 2.5),
+            egui::pos2(rect.right() - 1.0, rect.bottom()),
+        );
+        ui.painter()
+            .rect_filled(lip, CornerRadius::same(4), border_color);
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            Stroke::new(1.0, border_color),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        // Dashed border empty chip for unbound sounds.
+        let dash_color = if hovered { theme::MUTED } else { theme::BORDER };
+        let pts = [
+            egui::pos2(rect.left() + 3.0, rect.top()),
+            egui::pos2(rect.right() - 3.0, rect.top()),
+            egui::pos2(rect.right(), rect.top() + 3.0),
+            egui::pos2(rect.right(), rect.bottom() - 3.0),
+            egui::pos2(rect.right() - 3.0, rect.bottom()),
+            egui::pos2(rect.left() + 3.0, rect.bottom()),
+            egui::pos2(rect.left(), rect.bottom() - 3.0),
+            egui::pos2(rect.left(), rect.top() + 3.0),
+            egui::pos2(rect.left() + 3.0, rect.top()),
+        ];
+        ui.painter().add(egui::Shape::dashed_line(
+            &pts,
+            Stroke::new(1.0, dash_color),
+            4.0,
+            3.0,
+        ));
+    }
+
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, text, font, colour);
+
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !recording && slot.hotkey.is_some() {
         if rejected {
             response.on_hover_text(
@@ -3137,9 +3713,13 @@ fn slot_colors(
     slot: &SoundSlot,
     playing: bool,
     recording: bool,
+    board_accent: Color32,
 ) -> (Color32, Stroke) {
     if recording {
-        return (theme::ACCENT_SOFT, Stroke::new(2.0, theme::ACCENT));
+        return (
+            theme::board_soft(board_accent),
+            Stroke::new(2.0, board_accent),
+        );
     }
     if slot.missing {
         return (theme::BG_SOFT, Stroke::new(1.5, theme::DANGER));
@@ -3212,6 +3792,10 @@ mod tests {
         let save_error = None;
         let read_only = false;
         let close_to_tray = false;
+        let warn_typing_hotkeys = true;
+        let check_for_updates = false;
+        let last_update_check = None;
+        let dismissed_update_version = None;
         let next_slot_id = 1;
         SoundboardApp {
             ctx: ctx.clone(),
@@ -3225,6 +3809,8 @@ mod tests {
             hotkey_tx,
             hotkey_rx,
             hotkey_state: HotkeyBackendState::Starting,
+            hotkey_suspended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            volume_drag_slot: None,
             record_tx,
             record_rx,
             mic_session: None,
@@ -3257,6 +3843,13 @@ mod tests {
             notified_rejected_hotkeys: HashSet::new(),
             tray: None,
             close_to_tray,
+            warn_typing_hotkeys,
+            check_for_updates,
+            last_update_check,
+            dismissed_update_version,
+            update_rx: None,
+            available_update: None,
+            update_status_note: None,
             settings_open: false,
             recorder_open: false,
             search: String::new(),
@@ -3502,6 +4095,42 @@ mod tests {
         app.recording = None;
         app.push_hotkey_rebuild();
         assert!(matches!(rx.try_recv(), Ok(HotkeyCommand::Rebuild(b)) if b.len() == 1));
+    }
+
+    #[test]
+    fn typing_warnings_toggle_controls_confirm_dialog() {
+        let mut app = test_app();
+        app.boards[0]
+            .slots
+            .push(SoundSlot::with_file(1, "A", "/a.wav"));
+        app.warn_typing_hotkeys = true;
+        app.guard_hotkey(1, Hotkey::simple("K"));
+        assert!(app.confirm.is_some());
+
+        app.confirm = None;
+        app.warn_typing_hotkeys = false;
+        app.guard_hotkey(1, Hotkey::simple("K"));
+        assert!(app.confirm.is_none());
+        assert_eq!(app.boards[0].slots[0].hotkey, Some(Hotkey::simple("K")));
+    }
+
+    #[test]
+    fn poll_update_respects_dismissed_version_and_shows_newer() {
+        let mut app = test_app();
+        app.dismissed_update_version = Some("0.1.5".to_owned());
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        app.update_rx = Some(rx);
+        tx.send(crate::update::UpdateStatus::Available("0.1.5".to_owned()))
+            .unwrap();
+        assert!(app.poll_update());
+        assert!(app.available_update.is_none());
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        app.update_rx = Some(rx);
+        tx.send(crate::update::UpdateStatus::Available("0.1.6".to_owned()))
+            .unwrap();
+        assert!(app.poll_update());
+        assert_eq!(app.available_update.as_deref(), Some("0.1.6"));
     }
 
     #[test]

@@ -1,142 +1,153 @@
-# 🔊 Open Soundboard
+# Open Soundboard
 
 Built by [IAmThroot](https://github.com/IAmThroot).
 
-A dead-simple, blazing-fast, modern desktop soundboard for Windows. Map audio clips to global keyboard hotkeys and play them out through your speakers, headphones, or a virtual audio cable routed directly into Discord, Zoom, OBS, or in-game voice chat.
+A fast, lightweight desktop soundboard for Windows. Map audio clips to global keyboard hotkeys and play them through your speakers, headphones, or a virtual audio cable routed into Discord, Zoom, OBS, or in-game voice chat.
 
-Designed for gamers, streamers, podcasters, and everyday users who want a soundboard that just works—with zero bloat, instant startup, low latency, and a clean, responsive interface.
+No accounts, no ads, and no telemetry. Everything lives locally on your machine.
 
 ---
 
 ## Features
 
-- ** Global System-Wide Hotkeys**  
-  Trigger sounds from anywhere—even while tabbed into full-screen games or when the soundboard is minimized to the system tray. Supports single keys (`F1`–`F24`, letters, numbers, numpad, media keys) and composite chords (e.g. `Ctrl+Alt+1`, `Shift+F5`).
-- **🗂 Unlimited Soundboards**  
-  Organize clips into dedicated boards (e.g. *Gaming*, *Memes*, *D&D*, *Reactions*). Easily add, rename, switch, and delete boards on the fly.
-- **✂ Visual Waveform & Trim Editor**  
-  Non-destructively trim long clips directly in the app. Inspect the audio waveform, drag start and end handles with millisecond precision, preview the cut, and save.
-- **🎙 In-App Microphone Recording**  
-  Record voice lines or sound effects directly from your microphone with one click. Recorded takes are automatically saved as 16-bit WAV files and added to your active board as sound tiles. Built with stream-death recovery and a startup watchdog. If a microphone driver hangs while opening, the app waits for that worker instead of starting more threads; restart the app if the driver never returns.
-- **🎚️ Device Routing & Master Controls**  
-  Select your audio output device on the fly—route clips through your headset for personal listening or through a virtual audio cable (like VB-Cable) to broadcast to voice chat. Features a master volume slider and a universal panic/stop hotkey you can bind to any key.
-- ** System Tray Integration**  
-  Keep your taskbar uncluttered. Enable "Close to Tray" in Settings so the app runs unobtrusively in the background while keeping all global hotkeys fully active.
-- **💾 Automatic Atomic Persistence**  
-  No manual save buttons. Your boards, sound configurations, volume levels, and hotkey bindings are saved atomically to `%APPDATA%\OpenSoundboard\Open Soundboard\config\config.json`, preventing config corruption even during unexpected shutdowns.
-- **⚡ Ultra-Lightweight & Native**  
-  Written written in Rust using `eframe`/`egui`, `rodio`, and `cpal`. Designed for low idle CPU use and quick startup.
+- **Global System-Wide Hotkeys**
+  Trigger sounds from anywhere—even while tabbed into full-screen games or minimized to the system tray. Supports single keys (`F1`–`F24`, letters, numbers, numpad, arrows, media keys) and chords (e.g. `Ctrl+Alt+1`, `Ctrl+Numpad 5`). Top-row digits and numpad keys can be bound independently on Windows.
+- **Custom Boards & Accent Colors**
+  Organize sounds into dedicated boards (e.g. *Gaming*, *Memes*, *Alerts*). Search within the active board, pick a per-board accent color, and undo recent edits (up to 20 session snapshots).
+- **Compact Sound Cards**
+  Circular Play/Stop buttons colored by the active board, duration and volume metadata, drag-to-reorder handles, and `kbd`-style keycap hotkey chips (dashed when unbound).
+- **Visual Waveform & Trim Editor**
+  Non-destructively trim long clips directly in the app. Inspect the streamed waveform, drag start and end handles, preview the cut, and save.
+- **In-App Microphone Recording**
+  Record directly from your microphone into 16-bit WAV files added straight to your board. Includes a live input meter, timer, stream-death recovery, 10-minute take cap, dropped-chunk warnings, and a startup watchdog.
+- **Device Routing & Master Controls**
+  Switch output devices on the fly—route to your headset or a virtual audio cable (like VB-Cable). Footer status shows the actual output device and warns on fallback or disconnect without overwriting your preference. Includes per-sound volume, master volume, and a global Stop All hotkey.
+- **Portable `.osboard` Bundles**
+  Export and import self-contained `.osboard` bundles (up to 64 MB of audio per board). Imported boards receive fresh IDs and unassigned hotkeys.
+- **System Tray, Atomic Saves & Single Instance**
+  Optional close-to-tray keeps global hotkeys active in the background. Config writes run atomically on a background thread (`fsync` before rename), and a single-instance lock prevents two windows from overwriting the same config.
+- **Opt-In Update Checks & Local Logs**
+  No telemetry. Update checks are **off by default** in Settings (with a manual **Check for updates now** button, 24-hour throttle, and persisted banner dismissal). Rotating local logs are stored on disk with zero audio data.
+- **Lightweight & Native**
+  Written in Rust using `eframe`/`egui`, `rodio`, and `cpal`. Uses minimal resources at idle and starts quickly.
 
 ---
 
-## 📦 Installation Guide
+## Installation
 
 Open Soundboard runs on **64-bit Windows 10 and Windows 11**.
 
 ### Option 1: Windows Installer (Recommended)
 
-1. Download **`OpenSoundboard-Setup-0.1.4.exe`** from the [Releases](https://github.com/IAmThroot/Open-Soundboard/releases) page.
+1. Download **`OpenSoundboard-Setup-0.1.5.exe`** from the [Releases](https://github.com/IAmThroot/Open-Soundboard/releases) page.
 2. Run the installer.
-   - **No Administrator Rights Required:** Open Soundboard installs cleanly per-user into `%LOCALAPPDATA%\Programs\Open Soundboard`.
-   - Optionally check the box to create a Desktop shortcut.
+   - **Fresh install:** Installs per-user into `%LOCALAPPDATA%\Programs\Open Soundboard` (no admin rights required). Optionally create a Desktop shortcut.
+   - **Upgrade:** Run the new installer over your existing installation. Your boards, settings, and recordings in `%APPDATA%\OpenSoundboard\Open Soundboard` are preserved.
 3. Launch Open Soundboard from your Start Menu or Desktop.
 
-> **Upgrading / Uninstalling:** When you update or uninstall Open Soundboard, your boards, settings, and custom mic recordings are stored safely in `%APPDATA%\OpenSoundboard\Open Soundboard` and will remain intact.
+### Option 2: Portable ZIP
 
-### Option 2: Portable Zip
+1. Download **`OpenSoundboard-0.1.5-portable.zip`** from the [Releases](https://github.com/IAmThroot/Open-Soundboard/releases) page.
+2. Extract it anywhere (e.g., `Documents` or a USB drive).
+3. Run `open-soundboard.exe`.
+   - Your config (`config\config.json`), recordings (`data\recordings\`), and logs (`data\logs\`) are still stored per-user under `%APPDATA%\OpenSoundboard\Open Soundboard`, so upgrading by replacing the folder keeps your data intact.
 
-1. Download **`OpenSoundboard-0.1.4-portable.zip`** from the [Releases](https://github.com/IAmThroot/Open-Soundboard/releases) page.
-2. Extract the folder anywhere on your computer (e.g., `Documents` or a USB flash drive).
-3. Double-click `open-soundboard.exe` to run. No files are written to `Program Files` or the Windows Registry.
+### Verifying Downloads (SHA-256)
 
-> **SmartScreen Note:** Because Open Soundboard is an independent open-source binary, Windows SmartScreen may display an alert on first launch. Click **More info** → **Run anyway**.
+Every release attaches **`SHA256SUMS.txt`**. In PowerShell:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\OpenSoundboard-Setup-0.1.5.exe
+```
+
+Compare the output hash against `SHA256SUMS.txt`. Because Open Soundboard is an independent unsigned binary, Windows SmartScreen may warn on first launch—click **More info → Run anyway** after verifying the checksum.
 
 ---
 
-## 🛠 Building from Source
+## Usage Guide
 
-If you prefer building from source, you will need the Rust toolchain installed (Rust 1.95 or newer).
+### 1. Adding & Managing Sounds
+- Click **Add sound** to pick one or more files, or drag and drop `.mp3`, `.wav`, `.ogg`, `.flac`, `.m4a`, or `.aac` files onto the window.
+- Open a tile's **…** menu to adjust per-sound volume, rename, move earlier/later, trim, replace the file, clear the hotkey, or remove the sound. Drag the **⠿** grip onto another tile to reorder.
+- Per-sound volume multiplies master volume and applies to both clicks and global hotkeys.
+- **Undo** restores recent board edits (up to 20 snapshots per session; audio files on disk are retained).
+
+### 2. Binding Global Hotkeys
+- Click a sound's hotkey chip (or **Set stop key** in the footer), then press a key or chord (`F7`, `Ctrl+Shift+D`, `Ctrl+Numpad 5`).
+- Press `Esc` to cancel recording. Right-click a bound chip to clear it.
+- To disable confirmation dialogs for standalone typing keys, open **Settings** and uncheck **Warn before binding plain typing keys**.
+
+### 3. Routing Audio into Discord / Games / Zoom
+1. Install a virtual audio device such as **[VB-Audio Virtual Cable](https://vb-audio.com/Cable/)** (free).
+2. Select **`CABLE Input (VB-Audio Virtual Cable)`** as the **Output** device in Open Soundboard.
+3. In Discord, Zoom, or your game, set your **Input Device (Microphone)** to **`CABLE Output (VB-Audio Virtual Cable)`**.
+4. *(Optional)* To hear your own sounds, enable "Listen to this device" for CABLE Output in Windows Sound Control Panel, or use a mixer like Voicemeeter or SteelSeries Sonar.
+
+### 4. Trimming Audio Clips
+- Open a sound tile's **…** menu and choose **Trim sound**.
+- Drag the **blue start/end handles** to isolate the segment you want, click **▶ Play** to preview, and click **Save**.
+
+### 5. Recording from your Microphone
+- Click **Record** beside the board name, pick your microphone, and click **Start recording**.
+- Click **Stop and save**, or **Cancel take** to discard.
+- Takes are streamed directly to `%APPDATA%\OpenSoundboard\Open Soundboard\data\recordings\` and capped at 10 minutes. If opening a microphone takes longer than 8 seconds, the attempt is cancelled and Record stays disabled until the driver returns (restart the app if it stays stuck).
+
+### 6. Boards, Colors & Bundles
+- Click **+ New board** in the sidebar to create a board.
+- Click a board's **…** menu to **Rename / color** or **Delete** it.
+- Use **Export board** / **Import board** to share self-contained `.osboard` bundles.
+
+### 7. System Tray & Updates
+- Open **Settings** to toggle:
+  - **Close the window → hide to the system tray** (left-click the tray icon to restore, right-click to quit).
+  - **Warn before binding plain typing keys**.
+  - **Check for updates on startup** (off by default; checks at most once every 24 hours).
+- Use **Check for updates now** for one-click manual checks, or **Open logs folder** to inspect local diagnostic logs.
+
+---
+
+## Troubleshooting
+
+- **Hotkey won't trigger or shows ⚠:** Another program already owns that key, or a game is running as Administrator. Pick another key, or launch Open Soundboard as Administrator.
+- **Numpad keys & `Shift`:** Top-row digits and numpad keys (`Numpad 0`–`Numpad 9`, `Numpad +`, `Numpad -`, `Numpad /`, `Numpad .`) can be bound separately on Windows. Holding `Shift` temporarily inverts NumLock on Windows (`Shift + Numpad 5` sends `VK_CLEAR`), so `Ctrl+Numpad` and `Alt+Numpad` are more reliable. `global-hotkey` maps `Numpad Enter` to `VK_RETURN` (same as main `Enter`), and `egui-winit` does not emit `Numpad *`.
+- **Audio device unavailable:** Check the output status in the footer, reconnect the device, and click **↻** to refresh and reopen it.
+- **Missing audio file:** Click the red **!** circle or **Find Again** on the tile to re-link the moved file.
+- **Microphone won't open:** Check Windows microphone privacy permissions and make sure no other app has exclusive access.
+- **Diagnostic logs:** Open **Settings → Open logs folder** to view `open-soundboard.log` (rotated at 1 MB, up to 3 files, local only, no audio data).
+
+---
+
+## Limits & Platform Notes
+
+- **Supported Formats:** MP3, WAV, OGG (Vorbis), FLAC, and common AAC/M4A containers.
+- **Limits:** Up to **50 boards**, **150 sounds per board**, **64-character** board names, **256-character** sound names, **10-minute** microphone takes, and **64 MB** of audio (256 MB encoded) per `.osboard` bundle.
+- **Platform Scope:** The core audio engine and UI are cross-platform Rust, but global hotkeys (`RegisterHotKey`), numpad physical-key disambiguation, and the system tray icon are tailored for **Windows**.
+
+---
+
+## Building from Source
+
+Requires Rust 1.95 or newer.
 
 ```bash
-# Clone the repository
 git clone https://github.com/IAmThroot/Open-Soundboard.git
 cd Open-Soundboard
 
-# Run tests and linter
 cargo test --locked
+cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
-
-# Build and run the release executable
 cargo run --release
 ```
 
-To compile the Windows installer locally, install [Inno Setup 6](https://jrsoftware.org/isdl.php) and run:
+To compile the Windows installer locally with [Inno Setup 6](https://jrsoftware.org/isdl.php):
+
 ```powershell
-cargo build --release
-iscc /DMyAppVersion=0.1.4 packaging\installer.iss
+cargo build --locked --release
+iscc /DMyAppVersion=0.1.5 packaging\installer.iss
 ```
-
----
-
-## 📖 Usage Guide
-
-### 1. Adding Sounds
-- Click **+ Add sound** beside the board name, or drag audio files onto the window.
-- Browse and select your audio file (`.mp3`, `.wav`, `.ogg`, `.flac`, `.m4a`, or `.aac`).
-- The tile automatically derives its label from the audio file name.
-
-### 2. Binding Global Hotkeys
-- Open the **…** menu on a sound tile and choose its hotkey control.
-- Press the key or combination you want to bind (for example, `F7`, `Ctrl+Shift+D`, or `Numpad 1`).
-- To cancel or clear a key binding, press `Esc` while recording.
-- The hotkey will immediately work system-wide, even when Open Soundboard is minimized or playing a game.
-
-### 3. Routing Audio into Discord / Games / Zoom
-To play sounds into voice chat so your friends or teammates can hear them:
-1. Install a virtual audio device such as **[VB-Audio Virtual Cable](https://vb-audio.com/Cable/)** (free).
-2. In Open Soundboard, open the audio device dropdown at the bottom and select **`CABLE Input (VB-Audio Virtual Cable)`**.
-3. In Discord, Zoom, or your game's audio settings, set your **Input Device (Microphone)** to **`CABLE Output (VB-Audio Virtual Cable)`**.
-4. *(Optional — Hear your own sounds):* If you want to hear the sounds in your own headphones simultaneously, enable "Listen to this device" for CABLE Output in the Windows Sound Control Panel, or use software like Voicemeeter / SteelSeries Sonar.
-
-### 4. Trimming Audio Clips
-- Open the **…** menu on a sound tile and choose **Trim sound**.
-- An interactive waveform modal will appear.
-- Drag the **blue start handle** and **blue end handle** to isolate the exact section of the sound you want.
-- Click **▶ Play** to test your trim boundaries.
-- Click **Save**. Hotkeys and clicks will now play only the trimmed segment.
-
-### 5. Recording from your Microphone
-- Click **Record** beside the board name, select your microphone, then click **Start recording**. Speak or play the sound you wish to capture.
-- Click **Stop and save**, or **Cancel take** to discard the recording.
-- The recording is streamed directly to `%APPDATA%\OpenSoundboard\Open Soundboard\data\recordings\`, and a new tile is added to your board ready for hotkey assignment. A single take is capped at 10 minutes. If opening takes longer than eight seconds, the attempt is cancelled and Record stays disabled until the driver returns; restart the app if it remains stuck.
-- Only one copy of Open Soundboard runs at a time, so two windows can't overwrite the same layout.
-
-### 6. System Tray & Background Operation
-- Click **Settings** in the header.
-- Toggle **"Minimize / Close to System Tray"**.
-- Closing the window now hides Open Soundboard to the notification area near your clock.
-- Left-click or double-click the tray icon to restore the window, or right-click to quit.
-
----
-
-## ⚠ Limitations & Notes
-
-- **Supported Formats:** Open Soundboard decodes **MP3, WAV, OGG (Vorbis), FLAC, and common AAC/M4A audio containers**.
-- **Administrator Privileges & Games:** Windows security isolates elevated (Administrator) windows from non-elevated windows. If you are playing a game running in Administrator mode (common for games with kernel-level anti-cheat), launch Open Soundboard as Administrator so Windows allows hotkeys to register across the game.
-- **Platform Scope:** The core audio engine and UI are cross-platform Rust, but system-wide global hotkeys (`RegisterHotKey`) and the system tray notification icon are tailored specifically for **Windows**.
 
 ---
 
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
-
-## Sound Management & Boards
-
-- Add multiple sounds at once with **Add sound**, or drop MP3, WAV, OGG, FLAC, M4A, or AAC files onto the window.
-- Open a tile's **…** menu to rename it, adjust its volume, move it earlier/later, trim it, or remove it. Drag its grip onto another tile to place it before that sound.
-- Sound volume multiplies master volume and applies to both clicks and hotkeys.
-- **Undo** restores recent board edits, including removed sounds/boards, ordering, names, and trim changes. History holds 20 snapshots for this session; audio files are retained.
-- **Export board** creates an `.osboard` bundle containing board settings and audio. **Import board** copies audio into app storage and assigns new IDs. Imported hotkeys start unassigned to avoid conflicts.
-- Bundles support up to 64 MB of audio and 256 MB of encoded bundle data. A missing source file prevents export; restore it first.
-- The output footer shows opening, actual output/fallback, or unavailable status. The selected output preference is preserved during fallback.

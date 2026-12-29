@@ -1,6 +1,6 @@
 [package]
 name = "open-soundboard"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "A dead-simple soundboard for non-tech-savvy users"
 license = "MIT"
@@ -20,12 +20,14 @@ global-hotkey = "0.8"
 directories = "6"
 serde_json = "1"
 hound = "3"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # Win32 message pump for the hotkey thread (see src/hotkey.rs).
 # Version aligned with global-hotkey 0.8's own windows-sys.
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.26"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3
