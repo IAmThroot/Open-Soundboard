@@ -35,7 +35,7 @@ Open Soundboard runs on **64-bit Windows 10 and Windows 11**.
 
 ### Option 1: Windows Installer (Recommended)
 
-1. Download **`OpenSoundboard-Setup-0.1.3.exe`** from the [Releases](https://github.com/IAmThroot/Open-Soundboard/releases) page.
+1. Download **`OpenSoundboard-Setup-0.1.4.exe`** from the [Releases](https://github.com/IAmThroot/Open-Soundboard/releases) page.
 2. Run the installer.
    - **No Administrator Rights Required:** Open Soundboard installs cleanly per-user into `%LOCALAPPDATA%\Programs\Open Soundboard`.
    - Optionally check the box to create a Desktop shortcut.
